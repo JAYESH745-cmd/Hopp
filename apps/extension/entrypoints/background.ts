@@ -3,13 +3,35 @@ import { insertDraft } from "../providers/insert-draft";
 import { copyGuestConversations, readDatabase, updateDatabase } from "../storage/database";
 import { mergeCapturedMessages } from "../providers/merge-capture";
 import type { CapturedMessage } from "../providers/merge-capture";
+import { startProviderCapture } from "../providers/capture-chatgpt";
 import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccount } from "../storage/auth";
 import { baselineKey, convexTransport, emptyVault, parseVault, synchronize } from "@contextbridge/sync";
 import { syncAccount } from "../storage/sync";
 
 type PasteJob = { tabId: number; origin: string; prompt: string; expiresAt: number };
+type CaptureJob = { accountId: string; url: string; provider: string; conversationId: string; sessionId: string; ownerTabId?: number; readerTabId?: number };
 const JOB = "hoppPendingDraft";
 const STATUS = "hoppDraftStatus";
+
+async function readCapture(tabId: number): Promise<CaptureJob | undefined> {
+  const key = `hoppCapture:${tabId}`;
+  return (await chrome.storage.session.get(key))[key] as CaptureJob | undefined;
+}
+
+async function clearCapture(tabId: number, job: CaptureJob): Promise<void> {
+  const ownerId = job.ownerTabId ?? tabId;
+  const current = await readCapture(ownerId);
+  const keys = job.readerTabId ? [`hoppCapture:${job.readerTabId}`] : [];
+  if (current?.sessionId === job.sessionId && current.readerTabId === job.readerTabId) keys.push(`hoppCapture:${ownerId}`);
+  if (keys.length) await chrome.storage.session.remove(keys);
+  if (job.readerTabId) await chrome.tabs.remove(job.readerTabId).catch(() => undefined);
+}
+
+function sameChat(url: string | undefined, expected: string): boolean {
+  if (!url) return false;
+  const parsed = new URL(url);
+  return `${parsed.origin}${parsed.pathname}` === expected;
+}
 
 export default defineBackground(() => {
   chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResponse) => {
@@ -70,14 +92,13 @@ export default defineBackground(() => {
     if (request.kind === "hopp-capture-complete" && _sender.tab?.id) {
       const tabId = _sender.tab.id;
       void (async () => {
-        const key = `hoppCapture:${tabId}`;
-        const data = await chrome.storage.session.get(key);
-        const config = data[key] as { accountId?: string; url?: string; conversationId?: string } | undefined;
+        const config = await readCapture(tabId);
+        if (!config || config.url !== request.url || !sameChat(_sender.url, config.url) || (config.readerTabId && config.readerTabId !== tabId)) return;
+        const key = `hoppCapture:${config.ownerTabId ?? tabId}`;
         const account = await currentAccount();
-        if (!config?.url || config.url !== request.url || !_sender.url || new URL(_sender.url).origin !== new URL(config.url).origin || new URL(_sender.url).pathname !== new URL(config.url).pathname) return;
-        if (config.accountId !== (account?.accountId ?? "guest")) { await chrome.storage.session.remove(key); await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the active account changed." }); return; }
-        await chrome.storage.session.set({ [`${key}:last`]: { url: config.url, accountId: account?.accountId ?? "guest" } });
-        await chrome.storage.session.remove(key);
+        if (config.accountId !== (account?.accountId ?? "guest")) { await clearCapture(tabId, config); await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the active account changed." }); return; }
+        await chrome.storage.session.set({ [`${key}:last`]: { url: config.url, accountId: config.accountId } });
+        await clearCapture(tabId, config);
         const prefix = request.timedOut ? "Capture timed out; some messages may be missing." : `Captured ${request.count ?? 0} visible messages.`;
         if (!request.count) { await chrome.storage.session.set({ [`${key}:status`]: "No messages found. Open a loaded conversation and try again." }); return; }
         if (!account) { await chrome.storage.session.set({ [`${key}:status`]: `${prefix} Saved on this device. Sign in to save to the website. Capture completeness is unverified.` }); return; }
@@ -98,39 +119,40 @@ export default defineBackground(() => {
       return true;
     }
     if (request.kind === "hopp-capture-stopped" && _sender.tab?.id) {
-      const key = `hoppCapture:${_sender.tab.id}`;
+      const tabId = _sender.tab.id;
       void (async () => {
-        const stored = await chrome.storage.session.get(key);
-        if (!request.url || stored[key]?.url !== request.url) return;
-        await chrome.storage.session.remove(key);
+        const config = await readCapture(tabId);
+        if (!config || config.url !== request.url || (config.readerTabId && config.readerTabId !== tabId)) return;
+        const key = `hoppCapture:${config.ownerTabId ?? tabId}`;
+        await clearCapture(tabId, config);
         await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the conversation changed." });
       })();
       return;
     }
     if (request.kind === "hopp-capture-update") {
       void (async () => {
+        let statusKey: string | undefined;
         try {
           const account = await currentAccount();
           const tabId = _sender.tab?.id;
           if (!tabId || !_sender.url || !request.url || !Array.isArray(request.messages) || request.messages.length > 5000) throw new Error("Invalid capture.");
-          const configKey = `hoppCapture:${tabId}`;
-          const data = await chrome.storage.session.get(configKey);
-          const config = data[configKey] as { conversationId: string; sessionId: string; url: string; provider: string; accountId?: string } | undefined;
-          const source = new URL(request.url);
-          const senderUrl = new URL(_sender.url);
+          const config = await readCapture(tabId);
+          statusKey = `hoppCapture:${config?.ownerTabId ?? tabId}:status`;
           const allowedOrigins: Record<string, string[]> = { chatgpt: ["https://chatgpt.com"], claude: ["https://claude.ai"], gemini: ["https://gemini.google.com"], deepseek: ["https://chat.deepseek.com"], perplexity: ["https://www.perplexity.ai", "https://perplexity.ai"] };
-          if (!config || config.accountId !== (account?.accountId ?? "guest") || request.provider !== config.provider || !allowedOrigins[config.provider]?.includes(source.origin) || source.origin !== senderUrl.origin || source.pathname !== senderUrl.pathname || source.origin !== new URL(config.url).origin || source.pathname !== new URL(config.url).pathname) throw new Error("Capture is not enabled for this conversation.");
+          if (!config || config.accountId !== (account?.accountId ?? "guest") || request.provider !== config.provider || !allowedOrigins[config.provider]?.includes(new URL(config.url).origin) || !sameChat(request.url, config.url) || !sameChat(_sender.url, config.url) || (config.readerTabId && config.readerTabId !== tabId)) throw new Error("Capture is not enabled for this conversation.");
           const entries = request.messages;
           if (entries.some((item) => !item || !["user", "assistant"].includes(item.role) || typeof item.content !== "string" || !item.content.trim() || item.content.length > 2_000_000 || !(typeof item.externalMessageId === "string" && item.externalMessageId || typeof item.captureId === "string" && item.captureId))) throw new Error("Invalid captured message.");
-          if (!entries.length) { const status = "No messages found. The site layout may have changed or history has not loaded; capture is unverified."; await chrome.storage.session.set({ [`${configKey}:status`]: status }); sendResponse({ ok: true, status }); return; }
+          if (!entries.length) { const status = "No messages found. The site layout may have changed or history has not loaded; capture is unverified."; await chrome.storage.session.set({ [statusKey]: status }); sendResponse({ ok: true, status }); return; }
           let changedWithoutMerge = 0;
           await updateDatabase((state) => {
+            const session = state.sessions.find((session) => session.id === config.sessionId);
+            if (session?.sourceUrl !== config.url || session.provider !== config.provider || session.captureMethod !== "live") throw new Error("The saved capture belongs to a different chat.");
             changedWithoutMerge = mergeCapturedMessages(state, config.conversationId, config.sessionId, entries, typeof request.title === "string" ? request.title : undefined);
           }, account?.accountId ?? "guest");
           const status = `Found ${entries.length} visible messages. ${changedWithoutMerge ? `${changedWithoutMerge} older or changed message(s) were not merged; review or import manually. ` : ""}Earlier messages may not be loaded; code formatting and attachments may be incomplete.`;
-          await chrome.storage.session.set({ [`${configKey}:status`]: status });
+          await chrome.storage.session.set({ [statusKey]: status });
           sendResponse({ ok: true, status });
-        } catch (error) { const detail = error instanceof Error ? error.message : "Capture failed."; if (_sender.tab?.id) await chrome.storage.session.set({ [`hoppCapture:${_sender.tab.id}:status`]: `Capture stopped or needs attention: ${detail}` }); sendResponse({ ok: false, error: detail }); }
+        } catch (error) { const detail = error instanceof Error ? error.message : "Capture failed."; if (statusKey) await chrome.storage.session.set({ [statusKey]: `Capture stopped or needs attention: ${detail}` }); sendResponse({ ok: false, error: detail }); }
       })();
       return true;
     }
@@ -155,11 +177,24 @@ export default defineBackground(() => {
   });
   chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
     if (change.status === "loading") {
-      const key = `hoppCapture:${tabId}`;
-      void chrome.storage.session.get(key).then(async (data) => { if (data[key]) { await chrome.storage.session.remove(key); await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the page reloaded or navigated." }); } });
+      void readCapture(tabId).then(async (capture) => {
+        if (!capture || capture.readerTabId === tabId) return;
+        await clearCapture(tabId, capture);
+        await chrome.storage.session.set({ [`hoppCapture:${tabId}:status`]: "Capture stopped because the page reloaded or navigated." });
+      });
     }
     if (change.status !== "complete" || !tab.url) return;
     void (async () => {
+      const capture = await readCapture(tabId);
+      if (capture?.readerTabId === tabId && tab.url !== "about:blank") {
+        try {
+          if (!sameChat(tab.url, capture.url)) throw new Error("ChatGPT did not open the selected chat.");
+          await chrome.scripting.executeScript({ target: { tabId }, func: startProviderCapture, args: [capture.provider] });
+        } catch {
+          await clearCapture(tabId, capture);
+          await chrome.storage.session.set({ [`hoppCapture:${capture.ownerTabId}:status`]: "Could not read the selected ChatGPT chat. Open it while signed in and try again." });
+        }
+      }
       const stored = await chrome.storage.session.get(JOB);
       const job = stored[JOB] as PasteJob | undefined;
       if (!job || job.tabId !== tabId) return;
@@ -180,5 +215,13 @@ export default defineBackground(() => {
     if (!Number.isSafeInteger(tabId)) return;
     void chrome.tabs.get(tabId).then((tab) => { if (!tab.active) return chrome.tabs.remove(tabId); }).catch(() => undefined);
   });
-  chrome.tabs.onRemoved.addListener((tabId) => { void chrome.storage.session.remove([`hoppCapture:${tabId}`, `hoppCapture:${tabId}:status`, `hoppCapture:${tabId}:last`]); void chrome.storage.session.get(JOB).then(async (stored) => { if ((stored[JOB] as PasteJob | undefined)?.tabId === tabId) await chrome.storage.session.remove(JOB); }); });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    void (async () => {
+      const capture = await readCapture(tabId);
+      if (capture) await clearCapture(tabId, capture);
+      await chrome.storage.session.remove([`hoppCapture:${tabId}:status`, `hoppCapture:${tabId}:last`]);
+      const stored = await chrome.storage.session.get(JOB);
+      if ((stored[JOB] as PasteJob | undefined)?.tabId === tabId) await chrome.storage.session.remove(JOB);
+    })();
+  });
 });

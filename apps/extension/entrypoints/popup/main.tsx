@@ -16,13 +16,14 @@ import type { LocalDatabase, Provider, ProviderSession, UnifiedMessage } from "@
 import { Message } from "../../components/Message";
 import { destinationUrls, providerLabels } from "../../providers/destinations";
 import { copyGuestConversations, localRepository, makeId, updateDatabase } from "../../storage/database";
-import { syncAccount } from "../../storage/sync";
+import { restoreEmptyAccount, syncAccount } from "../../storage/sync";
 import { startProviderCapture } from "../../providers/capture-chatgpt";
+import { findRepeatedCapture } from "../../providers/merge-capture";
 import { contextService, convexTransport } from "@contextbridge/sync";
 import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccount } from "../../storage/auth";
 import "./style.css";
 
-type CaptureSource = { url: string; accountId: string };
+type CaptureSource = { url: string; accountId: string; readerTabId?: number };
 type ChosenChat = { scope: string; sourceUrl: string | undefined; id: string };
 
 function chatUrl(url?: string): string | undefined {
@@ -57,7 +58,9 @@ function App() {
   const conversation = state?.conversations.find((item) => item.id === (chosenChatId ?? openChatId));
   const conversationId = conversation?.id ?? "";
   const capturing = Boolean(capture && capture.accountId === scope && capture.url === sourceUrl);
-  const messages = useMemo(() => state?.messages.filter((message) => message.conversationId === conversationId).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
+  const messages = useMemo(() => state?.messages.filter((message) => message.conversationId === conversationId && !message.captureCopyOf).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
+  const repeated = useMemo(() => state && conversationId ? findRepeatedCapture(state, conversationId) : undefined, [state, conversationId]);
+  const setAsideCount = state?.messages.filter((message) => message.conversationId === conversationId && message.captureCopyOf).length ?? 0;
   const conversationKey = JSON.stringify([scope, conversationId]);
   const selectedIds = selections.get(conversationKey) ?? null;
   const sourceMessages = selectedIds ? messages.filter((message) => selectedIds.has(message.id)) : messages;
@@ -168,6 +171,38 @@ function App() {
     });
   }
 
+  async function separateRepeatedCapture(restore = false) {
+    setBusy(true);
+    try {
+      let count = 0;
+      await updateDatabase((database) => {
+        const target = database.conversations.find((item) => item.id === conversationId);
+        if (!target) throw new Error("This chat is no longer saved.");
+        if (restore) {
+          for (const message of database.messages) {
+            if (message.conversationId !== conversationId || !message.captureCopyOf) continue;
+            delete message.captureCopyOf;
+            count++;
+          }
+        } else {
+          const current = findRepeatedCapture(database, conversationId);
+          if (!current || !repeated || JSON.stringify(current.pairs.map(({ duplicate, original }) => [duplicate.id, original.id])) !== JSON.stringify(repeated.pairs.map(({ duplicate, original }) => [duplicate.id, original.id]))) {
+            throw new Error("The saved chats changed. Review the suggested separation again.");
+          }
+          for (const { duplicate, original } of current.pairs) duplicate.captureCopyOf = original.id;
+          count = current.pairs.length;
+        }
+        target.messageCount = database.messages.filter((message) => message.conversationId === target.id && !message.captureCopyOf).length;
+        target.updatedAt = Date.now();
+      }, scope);
+      await refresh();
+      useAllMessages();
+      setPrepared(null);
+      setNotice(restore ? `Restored ${count} messages to this chat.` : `Set aside ${count} repeated messages. The original messages remain in their own chat.`);
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Could not update this chat."); }
+    finally { setBusy(false); }
+  }
+
   async function openSignIn(silent = false) {
     if (silent) {
       const { hoppLoginChallenge } = await chrome.storage.session.get("hoppLoginChallenge");
@@ -186,6 +221,17 @@ function App() {
     await disconnectWebsiteAccount();
     setAccount(null); setChosenChat(null); setSelections(new Map()); setPrepared(null); await refresh();
     setNotice("Account disconnected. To end your Clerk session, sign out on the Hopp website.");
+  }
+
+  async function loadSavedChats() {
+    if (!account) return;
+    setBusy(true);
+    try {
+      const count = await restoreEmptyAccount(account);
+      await refresh();
+      setNotice(count ? `Loaded ${count} saved chats from the website.` : "This website account has no saved chats.");
+    } catch (error) { setNotice(error instanceof Error ? error.message : "Could not load chats from the website."); }
+    finally { setBusy(false); }
   }
 
   async function finishConnection() {
@@ -213,8 +259,10 @@ function App() {
     if (!activeTabId || !activeUrl || !sourceUrl) { setNotice("Open a supported conversation and reopen Hopp."); return; }
     const key = `hoppCapture:${activeTabId}`;
     if (capturing) {
-      await chrome.storage.session.remove([key, `${key}:status`]);
-      await chrome.tabs.sendMessage(activeTabId, { kind: "hopp-stop-capture" }).catch(() => undefined);
+      const readerTabId = capture?.readerTabId;
+      await chrome.storage.session.remove([key, `${key}:status`, ...(readerTabId ? [`hoppCapture:${readerTabId}`] : [])]);
+      if (readerTabId) await chrome.tabs.remove(readerTabId).catch(() => undefined);
+      else await chrome.tabs.sendMessage(activeTabId, { kind: "hopp-stop-capture" }).catch(() => undefined);
       setCapture(undefined); setNotice("Capture stopped for this tab."); return;
     }
     const source = new URL(activeUrl);
@@ -228,6 +276,7 @@ function App() {
     };
     const adapter = supported[source.origin];
     if (!adapter || !adapter.path.test(source.pathname)) { setNotice("Open an existing supported conversation before starting capture."); return; }
+    let readerTabId: number | undefined;
     try {
       const granted = await chrome.permissions.request({ origins: [`${source.origin}/*`] });
       if (!granted) { setNotice("Capture access was not granted."); return; }
@@ -244,13 +293,29 @@ function App() {
         if (previous) sessionId = previous.id;
         else database.sessions.push({ id: sessionId, conversationId: id, provider: adapter.provider, sourceUrl, captureMethod: "live" });
       }, scope);
-      const config = { conversationId: id, sessionId, url: sourceUrl, provider: adapter.provider, accountId: scope };
-      await chrome.storage.session.set({ [key]: config });
+      // A ChatGPT sidebar switch can leave the previous thread mounted under the new URL.
+      // Navigate a separate document directly to the chosen URL and leave the user's tab intact.
+      if (adapter.provider === "chatgpt") {
+        readerTabId = (await chrome.tabs.create({ url: "about:blank", active: false })).id;
+        if (!readerTabId) throw new Error("Chrome could not open the source chat for capture.");
+      }
+      const config = { conversationId: id, sessionId, url: sourceUrl, provider: adapter.provider, accountId: scope, ...(readerTabId ? { readerTabId, ownerTabId: activeTabId } : {}) };
+      await chrome.storage.session.remove(`${key}:status`);
+      await chrome.storage.session.set({ [key]: config, ...(readerTabId ? { [`hoppCapture:${readerTabId}`]: config } : {}) });
       setCapture(config);
-      const results = await chrome.scripting.executeScript({ target: { tabId: activeTabId }, func: startProviderCapture, args: [adapter.provider] });
       selectConversation(id); await refresh();
-      setNotice(results[0]?.result ?? "Capture started, but no result was returned. Verify saved messages before generating a handoff.");
-    } catch (error) { await chrome.storage.session.remove(key); setNotice(error instanceof Error ? error.message : "Could not start capture."); }
+      if (readerTabId) {
+        setNotice("Loading this ChatGPT chat for capture…");
+        await chrome.tabs.update(readerTabId, { url: sourceUrl });
+      } else {
+        const results = await chrome.scripting.executeScript({ target: { tabId: activeTabId }, func: startProviderCapture, args: [adapter.provider] });
+        setNotice(results[0]?.result ?? "Capture started. Review saved messages before generating a handoff.");
+      }
+    } catch (error) {
+      await chrome.storage.session.remove([key, ...(readerTabId ? [`hoppCapture:${readerTabId}`] : [])]);
+      if (readerTabId) await chrome.tabs.remove(readerTabId).catch(() => undefined);
+      setNotice(error instanceof Error ? error.message : "Could not start capture.");
+    }
   }
 
   async function importConversation(appendTo?: string) {
@@ -276,7 +341,7 @@ function App() {
         const merged = mergeMessages(current, normalized.filter((message) => !priorPrompts.has(message.content.trim())), knownHandoffs);
         if (merged.conflicts.length) throw new Error(`Import stopped: ${merged.conflicts.length} conflicting message identifiers. Review the source; nothing was added.`);
         database.sessions.push(session); database.messages.push(...merged.added);
-        target.messageCount = current.length + merged.added.length;
+        target.messageCount = current.filter((message) => !message.captureCopyOf).length + merged.added.length;
         target.nextSequence = Math.max(target.nextSequence, (merged.added.at(-1)?.sequence ?? 0) + 1);
         target.activeProvider = parsed.provider; target.updatedAt = Date.now();
         const previous = database.snapshots.filter((item) => item.conversationId === target!.id).at(-1);
@@ -301,7 +366,7 @@ function App() {
     try {
       const latest = await localRepository.get(scope);
       const sourceIds = new Set(sourceMessages.map((message) => message.id));
-      const latestMessages = latest.messages.filter((item) => item.conversationId === conversation.id && sourceIds.has(item.id)).sort((a, b) => a.sequence - b.sequence);
+      const latestMessages = latest.messages.filter((item) => item.conversationId === conversation.id && !item.captureCopyOf && sourceIds.has(item.id)).sort((a, b) => a.sequence - b.sequence);
       if (latestMessages.length !== sourceMessages.length || latestMessages.some((message, index) => message.contentHash !== sourceMessages[index]?.contentHash)) {
         await refresh();
         throw new Error("The source messages changed. Review your selection and generate again.");
@@ -405,7 +470,7 @@ function App() {
     await updateDatabase((database) => {
       database.messages = database.messages.filter((item) => item.conversationId !== conversation.id || item.id !== message.id);
       const target = database.conversations.find((item) => item.id === conversation.id);
-      if (target) { target.messageCount = database.messages.filter((item) => item.conversationId === target.id).length; target.updatedAt = Date.now(); }
+      if (target) { target.messageCount = database.messages.filter((item) => item.conversationId === target.id && !item.captureCopyOf).length; target.updatedAt = Date.now(); }
     }, scope);
     await refresh();
     setPrepared(null);
@@ -425,13 +490,17 @@ function App() {
   return <main className="popup">
     <header><div><p className="eyebrow">YOUR AI CONVERSATIONS</p><h1>Hopp<span className="brand-dot">.</span></h1></div><button className="link" onClick={() => void (account ? signOut() : pendingAccount ? finishConnection() : openSignIn())}>{account ? "Disconnect" : pendingAccount ? "Connect account" : "Sign in / sign up"}</button></header>
     <p className="account-hint">{account ? "Signed in · your conversations can sync to the website." : "Your conversations stay on this device. Sign in to save them to the website."}</p>
-    {account && <button className="secondary" onClick={() => void (async () => { try { setBusy(true); await syncAccount(account); await refresh(); setNotice("Conversations saved to your account."); } catch { setNotice("Could not save to the website. Your conversations are still on this device."); } finally { setBusy(false); } })()}>Save to website</button>}
+    {account && (state.conversations.length
+      ? <button className="secondary" disabled={busy} onClick={() => void (async () => { try { setBusy(true); await syncAccount(account); await refresh(); setNotice("Conversations saved to your account."); } catch { setNotice("Could not save to the website. Your conversations are still on this device."); } finally { setBusy(false); } })()}>Save to website</button>
+      : <button className="secondary" disabled={busy} onClick={() => void loadSavedChats()}>Load saved chats from website</button>)}
     <p className="platform">Current platform: <strong>{providerLabels[platform]}</strong></p>
     <section><h2>Capture conversation</h2><p className="hint">Capture starts on the open conversation and stops automatically when it settles. Older unloaded messages or attachments may be missing.</p><button className="primary" onClick={() => void toggleCapture()}>{capturing ? "Cancel capture" : "Start capture"}</button></section>
     <label>Conversation<select value={conversationId} onChange={(event) => selectConversation(event.target.value)}><option value="">Select a conversation</option>{state.conversations.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
     {conversation && (
       <section className="chat-messages" key={conversationKey} aria-labelledby="chat-title">
         <h2 id="chat-title">{conversation.title}</h2>
+        {repeated && <div className="notice"><p>{repeated.pairs.length} messages also appear together in “{repeated.original.title}”.</p><button type="button" className="secondary" disabled={busy} onClick={() => void separateRepeatedCapture()}>Separate repeated messages</button></div>}
+        {setAsideCount > 0 && <div className="hint"><p>{setAsideCount} repeated messages set aside.</p><button type="button" className="secondary" disabled={busy} onClick={() => void separateRepeatedCapture(true)}>Restore set-aside messages</button></div>}
         {messages.length ? (
           <details>
             <summary>{isCapturedChat ? "Captured messages" : "Saved messages"} ({sourceMessages.length} of {messages.length} included)</summary>

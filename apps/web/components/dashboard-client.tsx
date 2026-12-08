@@ -60,7 +60,7 @@ function DashboardContent({ view, conversationId, userId, getToken }: { view: Vi
   const commit = (next: LocalDatabase) => { setState(next); saveState(next, userId); };
   const conversations = state?.conversations ?? [];
   const target = conversations.find((item) => item.id === conversationId);
-  const messages = useMemo(() => state?.messages.filter((item) => item.conversationId === conversationId).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
+  const messages = useMemo(() => state?.messages.filter((item) => item.conversationId === conversationId && !item.captureCopyOf).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
   const sourceMessages = selection ? messages.filter((message) => selection.has(message.id)) : messages;
   const previewKey = JSON.stringify([mode, budget, sourceMessages.map(({ id, contentHash }) => [id, contentHash])]);
   const handoff = prepared?.key === previewKey ? prepared.prompt : "";
@@ -92,7 +92,7 @@ function DashboardContent({ view, conversationId, userId, getToken }: { view: Vi
   function deleteMessage(id: string) {
     if (!state || !target) return;
     const remaining = state.messages.filter((item) => item.id !== id);
-    const count = remaining.filter((item) => item.conversationId === target.id).length;
+    const count = remaining.filter((item) => item.conversationId === target.id && !item.captureCopyOf).length;
     commit({ ...state, messages: remaining, conversations: state.conversations.map((item) => item.id === target.id ? { ...item, messageCount: count, updatedAt: Date.now() } : item) });
   }
 
@@ -155,4 +155,4 @@ function DashboardContent({ view, conversationId, userId, getToken }: { view: Vi
 function Header({ title, description }: { title: string; description: string }) { return <div className="page-heading"><div><h1>{title}</h1><p>{description}</p></div></div>; }
 function Empty({ title, text }: { title: string; text: string }) { return <div className="empty"><h2>{title}</h2><p>{text}</p></div>; }
 function ConversationRow({ conversation }: { conversation: Conversation }) { return <Link href={`/dashboard/conversations/${conversation.id}`} className="conversation-row"><div><h3>{conversation.title}</h3><p>{conversation.messageCount} messages · updated {isoTime(conversation.updatedAt)}</p></div><span className="pill">{labelProvider(conversation.activeProvider)}</span></Link>; }
-function Overview({ state }: { state: LocalDatabase }) { const tokenEstimate = estimateMessagesTokens(state.messages); return <section><Header title="Welcome back" description="Your saved conversation memory at a glance." /><div className="stats"><div className="stat"><small>Stored messages</small><strong>{state.messages.length}</strong></div><div className="stat"><small>Conversations</small><strong>{state.conversations.length}</strong></div><div className="stat"><small>Completed transfers</small><strong>{state.transfers.length}</strong></div></div><article className="card"><h3>Estimated stored context</h3><p>About {tokenEstimate.toLocaleString()} tokens across your browser-local messages. This is only an approximation, not a provider limit.</p></article><div style={{ marginTop: 14 }}>{state.conversations.length ? state.conversations.slice(0, 5).map((item) => <ConversationRow key={item.id} conversation={item} />) : <Empty title="Start in the extension" text="Install Hopp, paste a transcript, then generate a handoff to continue on another platform." />}</div></section>; }
+function Overview({ state }: { state: LocalDatabase }) { const messages = state.messages.filter((message) => !message.captureCopyOf); const tokenEstimate = estimateMessagesTokens(messages); return <section><Header title="Welcome back" description="Your saved conversation memory at a glance." /><div className="stats"><div className="stat"><small>Stored messages</small><strong>{messages.length}</strong></div><div className="stat"><small>Conversations</small><strong>{state.conversations.length}</strong></div><div className="stat"><small>Completed transfers</small><strong>{state.transfers.length}</strong></div></div><article className="card"><h3>Estimated stored context</h3><p>About {tokenEstimate.toLocaleString()} tokens across your browser-local messages. This is only an approximation, not a provider limit.</p></article><div style={{ marginTop: 14 }}>{state.conversations.length ? state.conversations.slice(0, 5).map((item) => <ConversationRow key={item.id} conversation={item} />) : <Empty title="Start in the extension" text="Install Hopp, paste a transcript, then generate a handoff to continue on another platform." />}</div></section>; }

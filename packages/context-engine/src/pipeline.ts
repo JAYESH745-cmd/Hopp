@@ -65,7 +65,7 @@ function collect(messages: UnifiedMessage[], role: "user" | "assistant", pattern
 }
 
 export function buildStructuredContext(input: { conversationId: string; messages: UnifiedMessage[]; selectedTopicId?: string; focused?: boolean; captureMethod?: "live" | "import" }): StructuredContext {
-  const chronological = [...input.messages].filter((m) => m.conversationId === input.conversationId).sort((a, b) => a.sequence - b.sequence);
+  const chronological = input.messages.filter((m) => m.conversationId === input.conversationId && !m.captureCopyOf).sort((a, b) => a.sequence - b.sequence);
   const topics = segmentTopics(chronological);
   const activeTopic = topics.find((topic) => topic.messageIds.includes(chronological.at(-1)?.id ?? ""));
   const chosen = input.selectedTopicId ? topics.find((topic) => topic.id === input.selectedTopicId) : activeTopic;

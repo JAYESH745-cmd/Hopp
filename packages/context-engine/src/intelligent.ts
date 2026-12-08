@@ -69,7 +69,7 @@ function warning(input: { live?: boolean; fallback?: string | null; partial?: bo
 
 export async function generateIntelligentHandoff(input: { conversationId: string; messages: UnifiedMessage[]; mode: Mode; tokenBudget: number; extract?: ExtractionProvider; captureMethod?: "live" | "import"; handoffId?: string }): Promise<{ prompt: string; handoffId: string; coveredThroughSequence: number; diagnostics: HandoffDiagnostics }> {
   const started = Date.now();
-  const messages = input.messages.filter((message) => message.conversationId === input.conversationId).sort((a, b) => a.sequence - b.sequence);
+  const messages = input.messages.filter((message) => message.conversationId === input.conversationId && !message.captureCopyOf).sort((a, b) => a.sequence - b.sequence);
   if (!messages.length) throw new Error("No messages are available for a handoff.");
   const safe: SafeMessage[] = messages.map((message) => ({ id: message.id, role: message.role, content: redactPotentialSecrets(message.content), sequence: message.sequence }));
   const diagnostics: HandoffDiagnostics = { mode: input.mode, stages: ["source_selection", "credential_redaction"], llm: "not_requested", validation: "not_run", fallback: false, partial: false, reason: null, inputTokens: estimateMessagesTokens(messages), outputTokens: 0, overBudget: false, provider: input.extract?.providerName ?? "not configured", messageCount: messages.length, largestMessageTokens: Math.max(...messages.map((m) => estimateTokens(m.content))), chunks: 0, successfulChunks: 0, failedChunks: 0, retries: 0, latencyMs: 0, requestBudgetBytes: input.extract?.maxRequestBytes ?? null, modelInputTokens: null, modelOutputTokens: null };

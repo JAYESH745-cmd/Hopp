@@ -29,8 +29,10 @@ export async function startProviderCapture(provider: string): Promise<string> {
     };
     const selector = selectors[provider];
     if (!selector) return "This platform does not have a capture adapter.";
-    const withinChat = (node: HTMLElement) => !node.closest('[hidden], [inert], [aria-hidden="true"], nav, [role="navigation"], [role="dialog"]');
-    let candidates = [...document.querySelectorAll<HTMLElement>(selector)].filter(withinChat);
+    const withinChat = (node: HTMLElement) => !node.closest('[hidden], [inert], [aria-hidden="true"], nav, [role="navigation"], [role="dialog"]') &&
+      node.checkVisibility({ visibilityProperty: true });
+    const thread = provider === "chatgpt" ? document.querySelector('main, [role="main"]') ?? document : document;
+    let candidates = [...thread.querySelectorAll<HTMLElement>(selector)].filter(withinChat);
     // Some ChatGPT layouts label turns with accessible headings rather than
     // data-message-author-role. Limit the fallback to containers with exactly
     // one such heading, so that navigation and neighboring turns are excluded.
@@ -63,11 +65,11 @@ export async function startProviderCapture(provider: string): Promise<string> {
       return render(copy).replace(/\n{3,}/g, "\n\n").trim();
     };
     if (provider === "chatgpt" && candidates.length === 0) {
-      const headings = [...document.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6,[role="heading"]')]
+      const headings = [...thread.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6,[role="heading"]')]
         .filter((node) => withinChat(node) && /^(?:you said\s*:?\s*(?:you)?|chatgpt said\s*:?\s*(?:chatgpt)?)$/i.test(node.textContent?.trim() ?? ""));
       for (const heading of headings) {
         let node = heading.parentElement;
-        while (node && node !== document.body && headings.filter((other) => node!.contains(other)).length === 1) {
+        while (node && node !== document.body && node !== thread && headings.filter((other) => node!.contains(other)).length === 1) {
           if (cleanHeadingTurn(node).trim()) { headingRoles.set(node, /^you/i.test(heading.textContent ?? "") ? "user" : "assistant"); break; }
           node = node.parentElement;
         }

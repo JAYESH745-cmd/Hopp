@@ -5,7 +5,7 @@ import { buildStructuredContext } from "./pipeline";
 /** A conservative, extractive snapshot. Statements remain linked to source in the handoff pipeline. */
 export function createDeterministicSnapshot(input: SnapshotInput): ContextSnapshot {
   if (input.previous?.manuallyEdited) return input.previous;
-  const messages = [...input.messages].sort((a, b) => a.sequence - b.sequence);
+  const messages = input.messages.filter((message) => message.conversationId === input.conversationId && !message.captureCopyOf).sort((a, b) => a.sequence - b.sequence);
   const context = buildStructuredContext({ conversationId: input.conversationId, messages });
   const summary = "No verified summary available; consult the source messages.";
   const keyFacts = context.establishedFacts.map((claim) => claim.text);

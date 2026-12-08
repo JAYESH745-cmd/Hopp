@@ -30,6 +30,8 @@ export interface UnifiedMessage {
   contentHash: string;
   externalMessageId?: string;
   attachments?: AttachmentReference[];
+  /** Retained for recovery after a user confirms a copy from another saved chat. */
+  captureCopyOf?: string;
   /** Local-only metadata; not uploaded unless the user enables sync. */
   pinned?: boolean;
 }

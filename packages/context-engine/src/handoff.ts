@@ -9,7 +9,7 @@ export function generateHandoff(input: {
   options: import("./types").ContextBudgetOptions;
   handoffId?: string;
 }): HandoffResult {
-  const source = input.messages.filter((message) => message.conversationId === input.conversationId);
+  const source = input.messages.filter((message) => message.conversationId === input.conversationId && !message.captureCopyOf);
   const topicContext = buildStructuredContext({ conversationId: input.conversationId, messages: source, focused: input.options.transferMode === "compact", ...(input.options.selectedTopicId ? { selectedTopicId: input.options.selectedTopicId } : {}), ...(input.options.captureMethod ? { captureMethod: input.options.captureMethod } : {}) });
   const focusedIds = new Set(topicContext.recentMessages.map((message) => message.id));
   const candidates = source.filter((message) => focusedIds.has(message.id));
