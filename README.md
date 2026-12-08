@@ -43,7 +43,9 @@ pnpm test
 pnpm build
 ```
 
-Start the website with `pnpm dev`. The command packages the extension into the website's downloadable ZIP before starting Next.js. `pnpm build` does the same for a production build, placing the generated archive at `apps/web/public/downloads/hopp-chrome.zip`; include that public file when deploying the web build. To regenerate only the download, run `pnpm --filter @contextbridge/extension package:web`.
+Start the website with `pnpm dev`. The command packages the localhost extension before starting Next.js. `pnpm build` packages the extension for [the hosted Hopp website](https://web-weld-mu-14.vercel.app) and places the archive at `apps/web/public/downloads/hopp-chrome.zip`. To regenerate only the hosted download, run `pnpm --filter @contextbridge/extension package:web`.
+
+On Vercel, use `apps/web` as the Root Directory and enable **Include source files outside of the Root Directory in the Build Step**. The web app's `vercel.json` runs the workspace build so the download is regenerated with each deployment. Set `NEXT_PUBLIC_CONVEX_URL` and the Clerk keys in the Vercel project environment for your deployment. Set `WXT_HOPP_WEB_URL` there only if the extension should use a different website origin.
 
 Visitors download and extract the ZIP, open `chrome://extensions`, enable **Developer mode**, and select **Load unpacked** with the extracted folder. Keep the folder in place. This is manual distribution, not a Chrome Web Store install; users must download and reload updates themselves. For extension development, run `pnpm dev:extension`; WXT prints the unpacked development build directory.
 
@@ -59,7 +61,7 @@ Put your deployment values in `apps/web/.env.local` (Next.js loads environment f
 | `CLERK_SECRET_KEY` | only for sign-in | Server-only Clerk secret. Never use it in the extension. |
 | `NEXT_PUBLIC_CONVEX_URL` | only for sync | Browser-safe Convex deployment URL. |
 | `CONVEX_DEPLOYMENT` | only for Convex CLI | CLI deployment target; do not bundle into the extension. |
-| `WXT_HOPP_WEB_URL` | extension build | Exact website origin. Defaults to `http://localhost:3000` for development. |
+| `WXT_HOPP_WEB_URL` | optional build override | Exact website origin. Defaults to `https://web-weld-mu-14.vercel.app` for hosted packages and `http://localhost:3000` for development. Set a hosted override in the build environment. |
 | `WXT_CONVEX_URL` | extension build | Exact Convex cloud origin, matching `NEXT_PUBLIC_CONVEX_URL`. |
 | `CLERK_JWT_ISSUER_DOMAIN` | required in Convex | Clerk issuer URL for Convex JWT verification. Set this in the Convex deployment environment. |
 

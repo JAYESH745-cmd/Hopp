@@ -38,20 +38,63 @@ for (const signedIn of [false, true]) test(`a ${signedIn ? "signed-in" : "guest"
     }, sourceUrl);
     await popup.goto(`chrome-extension://${extensionId}/popup.html`);
     await popup.getByRole("button", { name: "Start capture", exact: true }).click();
-    await expect(popup.locator(".metrics")).toContainText("2");
-    await expect(popup.getByLabel("Conversation")).toContainText("Hopp project plan");
+    await expect(popup.getByText("Captured messages (2 of 2 included)")).toBeVisible();
+    await expect(popup.getByRole("combobox", { name: "Conversation", exact: true })).toContainText("Hopp project plan");
     const sourceTab = await worker.evaluate(async (url) => (await chrome.tabs.query({})).find((tab) => tab.url === url)?.id, sourceUrl);
     await popup.close();
     await expect.poll(() => worker.evaluate(async (tabId) => (await chrome.storage.session.get(`hoppCapture:${tabId}:status`))[`hoppCapture:${tabId}:status`], sourceTab), { timeout: 20000 }).toContain(signedIn ? "Saved to your account" : "Saved on this device");
     const reopened = await browser.newPage();
-    await reopened.addInitScript((url) => {
+    await reopened.addInitScript((tabId) => {
       const original = chrome.tabs.query.bind(chrome.tabs);
-      chrome.tabs.query = ((query: chrome.tabs.QueryInfo) => query.active ? original({}).then((tabs) => tabs.filter((tab) => tab.url === url)) : original(query)) as typeof chrome.tabs.query;
-    }, sourceUrl);
+      chrome.tabs.query = ((query: chrome.tabs.QueryInfo) => query.active ? original({}).then((tabs) => tabs.filter((tab) => tab.id === tabId)) : original(query)) as typeof chrome.tabs.query;
+      chrome.permissions.request = async () => true;
+    }, sourceTab);
     await reopened.goto(`chrome-extension://${extensionId}/popup.html`);
     await expect(reopened.getByRole("button", { name: "Start capture", exact: true })).toBeVisible();
     await expect(reopened.getByRole("status")).toContainText("unverified");
-    await expect(reopened.locator(".metrics")).toContainText("2");
+    await expect(reopened.getByText("Captured messages (2 of 2 included)")).toBeVisible();
     await expect(reopened.getByText("Workspace", { exact: true })).toHaveCount(0);
+
+    if (!signedIn) {
+      const secondUrl = "https://chatgpt.com/c/llm-fixture";
+      await browser.route(secondUrl, (route) => route.fulfill({ contentType: "text/html", body: '<title>LLM notes - ChatGPT</title><main><div data-message-author-role="user" data-message-id="m1">How do language models tokenize?</div><div data-message-author-role="assistant" data-message-id="m2">Tokenizers split text into tokens.</div></main>' }));
+      await source.goto(secondUrl);
+      await reopened.reload();
+      const picker = reopened.getByRole("combobox", { name: "Conversation", exact: true });
+      await expect(picker).toHaveValue("");
+      await expect(reopened.getByRole("region", { name: "Hopp project plan" })).toHaveCount(0);
+      await expect(reopened.getByRole("button", { name: "Generate & preview" })).toBeDisabled();
+
+      await reopened.getByRole("button", { name: "Start capture", exact: true }).click();
+      const llm = reopened.getByRole("region", { name: "LLM notes" });
+      await llm.getByText("Captured messages (2 of 2 included)").click();
+      await expect(llm.locator(".message")).toHaveCount(2);
+      await expect(llm).not.toContainText("My project is Hopp");
+      await llm.getByLabel("Include message #2", { exact: true }).check();
+      await reopened.getByLabel("Full Transcript").check();
+      await reopened.getByRole("button", { name: "Generate & preview" }).click();
+      await expect(reopened.getByLabel("Context preview")).toHaveValue(/Tokenizers split text into tokens/);
+      await expect(reopened.getByLabel("Context preview")).not.toHaveValue(/How do language models tokenize|My project is Hopp/);
+
+      await picker.selectOption({ label: "Hopp project plan" });
+      const plan = reopened.getByRole("region", { name: "Hopp project plan" });
+      await plan.getByText("Captured messages (2 of 2 included)").click();
+      await expect(plan.locator(".message")).toHaveCount(2);
+      await expect(plan).not.toContainText("Tokenizers split text into tokens");
+      reopened.once("dialog", (dialog) => dialog.accept());
+      await plan.locator(".history > div").filter({ hasText: "My project is Hopp" }).getByRole("button", { name: "Remove message" }).click();
+      await expect(plan.locator(".message")).toHaveCount(1);
+
+      await picker.selectOption({ label: "LLM notes" });
+      await llm.getByText("Captured messages (1 of 2 included)").click();
+      await expect(llm.locator(".message")).toHaveCount(2);
+      await expect(llm.getByLabel("Include message #2", { exact: true })).toBeChecked();
+      await expect(reopened.getByLabel("Context preview")).toHaveCount(0);
+
+      await source.goto(sourceUrl);
+      await reopened.reload();
+      await expect(plan.getByText("Captured messages (1 of 1 included)")).toBeVisible();
+      await expect(llm).toHaveCount(0);
+    }
   } finally { await browser.close(); }
 });

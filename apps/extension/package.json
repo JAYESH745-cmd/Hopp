@@ -5,7 +5,8 @@
   "scripts": {
     "dev": "wxt",
     "build": "wxt build",
-    "package:web": "wxt zip && node ./scripts/copy-download.mjs",
+    "package:web": "node ./scripts/package-web.mjs",
+    "package:web:local": "node ./scripts/package-web.mjs --local",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

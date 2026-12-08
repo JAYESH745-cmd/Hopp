@@ -83,7 +83,7 @@ test("captures ChatGPT turns labelled by accessible headings", async ({ page }) 
 });
 
 test("captures visible messages and observes new messages without inventing metadata", async ({ page }) => {
-  await page.route("https://chatgpt.com/c/test", (route) => route.fulfill({ contentType: "text/html", body: '<main><div data-message-author-role="user" data-message-id="m1">Hello</div><div data-message-author-role="assistant" data-message-id="m2">Hi</div></main>' }));
+  await page.route("https://chatgpt.com/c/test", (route) => route.fulfill({ contentType: "text/html", body: '<nav><div data-message-author-role="user">Preview of another chat</div></nav><main><div hidden><div data-message-author-role="user">Previously open chat</div></div><div data-message-author-role="user" data-message-id="m1">Hello</div><div data-message-author-role="assistant" data-message-id="m2">Hi</div></main>' }));
   await page.goto("https://chatgpt.com/c/test");
   await page.evaluate(() => {
     const state = window as unknown as { captured: unknown[]; stopListener?: (message: { kind: string }) => void; chrome: { runtime: unknown } };
@@ -96,6 +96,14 @@ test("captures visible messages and observes new messages without inventing meta
   expect(first?.messages).toEqual([{ role: "user", externalMessageId: "m1", content: "Hello" }, { role: "assistant", externalMessageId: "m2", content: "Hi" }]);
   await page.locator("main").evaluate((node) => { node.insertAdjacentHTML("beforeend", '<div data-message-author-role="user" data-message-id="m3">Next</div>'); });
   await expect.poll(() => page.evaluate(() => (window as unknown as { captured: unknown[] }).captured.length)).toBe(2);
+  await page.evaluate(() => {
+    history.pushState(null, "", "/c/second");
+    document.querySelector("main")!.innerHTML = '<div data-message-author-role="user" data-message-id="m1">New chat only</div>';
+  });
+  expect(await page.evaluate(startProviderCapture, "chatgpt")).toContain("Found 1 visible messages");
+  const secondChat = await page.evaluate(() => (window as unknown as { captured: Array<{ url: string; messages: Array<{ content: string }> }> }).captured.at(-1));
+  expect(secondChat?.url).toBe("https://chatgpt.com/c/second");
+  expect(secondChat?.messages.map(({ content }) => content)).toEqual(["New chat only"]);
   await page.evaluate(() => (window as unknown as { stopListener: (message: { kind: string }) => void }).stopListener({ kind: "hopp-stop-capture" }));
 });
 

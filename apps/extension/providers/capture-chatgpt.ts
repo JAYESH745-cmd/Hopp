@@ -1,7 +1,10 @@
 /** Injected only after permission. Reads rendered message elements, never network traffic or tokens. */
 export async function startProviderCapture(provider: string): Promise<string> {
-  const world = globalThis as typeof globalThis & { __hoppCapture?: { stop(): void; capture(): Promise<string> } };
-  if (world.__hoppCapture) return world.__hoppCapture.capture();
+  const world = globalThis as typeof globalThis & { __hoppCapture?: { path: string; stop(): void; capture(): Promise<string> } };
+  const initialPath = location.pathname;
+  const sourceUrl = `${location.origin}${initialPath}`;
+  if (world.__hoppCapture?.path === initialPath) return world.__hoppCapture.capture();
+  world.__hoppCapture?.stop();
   let timer: ReturnType<typeof setInterval> | undefined;
   let last = "";
   let stopped = false;
@@ -9,13 +12,12 @@ export async function startProviderCapture(provider: string): Promise<string> {
   let lastChanged = Date.now();
   let checking = false;
   const startedAt = Date.now();
-  const initialPath = location.pathname;
   const syntheticIds = new WeakMap<Element, string>();
   const capture = async (): Promise<string> => {
     if (stopped) return "Capture is stopped.";
     if (location.pathname !== initialPath) {
       world.__hoppCapture?.stop();
-      void chrome.runtime.sendMessage({ kind: "hopp-capture-stopped" }).catch(() => undefined);
+      void chrome.runtime.sendMessage({ kind: "hopp-capture-stopped", url: sourceUrl }).catch(() => undefined);
       return "Capture stopped because the conversation changed.";
     }
     const selectors: Record<string, string> = {
@@ -27,7 +29,8 @@ export async function startProviderCapture(provider: string): Promise<string> {
     };
     const selector = selectors[provider];
     if (!selector) return "This platform does not have a capture adapter.";
-    let candidates = [...document.querySelectorAll<HTMLElement>(selector)];
+    const withinChat = (node: HTMLElement) => !node.closest('[hidden], [inert], [aria-hidden="true"], nav, [role="navigation"], [role="dialog"]');
+    let candidates = [...document.querySelectorAll<HTMLElement>(selector)].filter(withinChat);
     // Some ChatGPT layouts label turns with accessible headings rather than
     // data-message-author-role. Limit the fallback to containers with exactly
     // one such heading, so that navigation and neighboring turns are excluded.
@@ -61,7 +64,7 @@ export async function startProviderCapture(provider: string): Promise<string> {
     };
     if (provider === "chatgpt" && candidates.length === 0) {
       const headings = [...document.querySelectorAll<HTMLElement>('h1,h2,h3,h4,h5,h6,[role="heading"]')]
-        .filter((node) => /^(?:you said\s*:?\s*(?:you)?|chatgpt said\s*:?\s*(?:chatgpt)?)$/i.test(node.textContent?.trim() ?? ""));
+        .filter((node) => withinChat(node) && /^(?:you said\s*:?\s*(?:you)?|chatgpt said\s*:?\s*(?:chatgpt)?)$/i.test(node.textContent?.trim() ?? ""));
       for (const heading of headings) {
         let node = heading.parentElement;
         while (node && node !== document.body && headings.filter((other) => node!.contains(other)).length === 1) {
@@ -123,15 +126,15 @@ export async function startProviderCapture(provider: string): Promise<string> {
         await capture();
         const streaming = Boolean(document.querySelector('[data-testid="stop-button"], button[aria-label="Stop generating"], button[aria-label="Stop response"]'));
         const timedOut = Date.now() - startedAt >= 90000;
-        if ((messageCount > 0 && !streaming && Date.now() - lastChanged >= 6000) || timedOut) {
+        if (!stopped && ((messageCount > 0 && !streaming && Date.now() - lastChanged >= 6000) || timedOut)) {
           world.__hoppCapture?.stop();
-          await chrome.runtime.sendMessage({ kind: "hopp-capture-complete", count: messageCount, timedOut }).catch(() => undefined);
+          await chrome.runtime.sendMessage({ kind: "hopp-capture-complete", url: sourceUrl, count: messageCount, timedOut }).catch(() => undefined);
         }
       } finally { checking = false; }
     })();
   }, 1500);
   const onMessage = (message: { kind?: string }) => { if (message.kind === "hopp-stop-capture") world.__hoppCapture?.stop(); };
   chrome.runtime.onMessage.addListener(onMessage);
-  world.__hoppCapture = { capture, stop() { stopped = true; if (timer) clearInterval(timer); chrome.runtime.onMessage.removeListener(onMessage); delete world.__hoppCapture; } };
+  world.__hoppCapture = { path: initialPath, capture, stop() { stopped = true; if (timer) clearInterval(timer); chrome.runtime.onMessage.removeListener(onMessage); delete world.__hoppCapture; } };
   return capture();
 }

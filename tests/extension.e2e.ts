@@ -43,7 +43,7 @@ test("signed-out users can use Hopp locally and optionally open website sign-in"
     await page.getByText("Import conversation", { exact: true }).first().click();
     await page.locator("textarea").first().fill("USER: I want to build a useful guest experience\nASSISTANT: Let's do it.");
     await page.getByRole("button", { name: "Import as new conversation", exact: true }).click();
-    await expect(page.locator(".metrics")).toContainText("2");
+    await expect(page.getByText("Saved messages (2 of 2 included)")).toBeVisible();
     await page.getByLabel("Full Transcript").check();
     await page.getByRole("button", { name: "Generate & preview" }).click();
     await expect(page.locator("textarea[readonly]")).toHaveValue(/build a useful guest experience/);
@@ -58,15 +58,15 @@ test("signed-out users can use Hopp locally and optionally open website sign-in"
     await expect(page.getByRole("status")).toHaveText("Context copied.");
     expect(await page.evaluate(() => (window as Window & { copiedContext?: string }).copiedContext)).toBe(preview);
     expect(await page.evaluate(async () => (await chrome.tabs.query({})).length)).toBe(tabCount);
-    const firstConversation = await page.getByLabel("Conversation").inputValue();
+    const firstConversation = await page.getByRole("combobox", { name: "Conversation", exact: true }).inputValue();
     await page.locator("textarea").first().fill("USER: Plan a different project\nASSISTANT: Start with a sketch.");
     await page.getByRole("button", { name: "Import as new conversation" }).click();
-    await expect(page.getByLabel("Conversation")).not.toHaveValue(firstConversation);
-    await expect(page.locator(".metrics")).toContainText("Saved messages 2");
+    await expect(page.getByRole("combobox", { name: "Conversation", exact: true })).not.toHaveValue(firstConversation);
+    await expect(page.getByText("Saved messages (2 of 2 included)")).toBeVisible();
     await page.getByRole("button", { name: "Generate & preview" }).click();
     await expect(page.getByLabel("Context preview")).toHaveValue(/Plan a different project/);
     await expect(page.getByLabel("Context preview")).not.toHaveValue(/build a useful guest experience/);
-    await page.getByLabel("Conversation").selectOption(firstConversation);
+    await page.getByRole("combobox", { name: "Conversation", exact: true }).selectOption(firstConversation);
     await expect(page.getByLabel("Context preview")).toHaveCount(0);
     await expect(page.getByText("Workspace", { exact: true })).toHaveCount(0);
     const website = await openWebsiteFixture(browser, page);
@@ -97,7 +97,7 @@ test("verified website sign-in connects the extension without pasting a token", 
     await popup.getByText("Import conversation", { exact: true }).first().click();
     await popup.locator("textarea").first().fill("USER: Preserve my guest conversation\nASSISTANT: Yes.");
     await popup.getByRole("button", { name: "Import as new conversation", exact: true }).click();
-    await expect(popup.locator(".metrics")).toContainText("2");
+    await expect(popup.getByText("Saved messages (2 of 2 included)")).toBeVisible();
     const website = await openWebsiteFixture(browser, popup);
     const response = await website.evaluate(async ({ extensionId, serviceUrl }) => {
       const nonce = new URL(location.href).searchParams.get("nonce");
@@ -107,8 +107,8 @@ test("verified website sign-in connects the extension without pasting a token", 
     expect(response).toMatchObject({ ok: true, pending: false });
     await expect(popup.getByRole("button", { name: "Disconnect", exact: true })).toBeVisible();
     await expect(popup.getByRole("button", { name: "Start capture", exact: true })).toBeVisible();
-    await popup.getByLabel("Conversation").selectOption({ label: "Imported conversation" });
-    await expect(popup.locator(".metrics")).toContainText("2");
+    await popup.getByRole("combobox", { name: "Conversation", exact: true }).selectOption({ label: "Imported conversation" });
+    await expect(popup.getByText("Saved messages (2 of 2 included)")).toBeVisible();
     await expect(popup.getByText("Groq settings", { exact: false })).toHaveCount(0);
   } finally { await browser.close(); }
 });
@@ -141,9 +141,9 @@ test("signed-in users can import and generate context, and account data stays is
     await expect(page.locator("textarea[readonly]")).toHaveValue(/HYBRID CONTEXT/);
     await expect(page.locator("textarea[readonly]")).toHaveValue(/USER OBJECTIVE/);
     await expect(page.locator("textarea[readonly]")).not.toHaveValue(/contextbridge:handoff|session_/);
-    await page.getByText("Choose source messages (4 of 4)", { exact: true }).click();
+    await page.getByText("Saved messages (4 of 4 included)", { exact: true }).click();
     await page.getByLabel("Include message #1", { exact: true }).check();
-    await expect(page.getByText("Choose source messages (1 of 4)", { exact: true })).toBeVisible();
+    await expect(page.getByText("Saved messages (1 of 4 included)", { exact: true })).toBeVisible();
     await expect(page.getByLabel("Context preview")).toHaveCount(0);
     for (const mode of ["Smart Context", "Hybrid Context", "Full Transcript"]) {
       await page.getByLabel(mode, { exact: true }).check();
@@ -174,16 +174,16 @@ test("signed-in users can import and generate context, and account data stays is
     await expect(page.locator("textarea[readonly]")).toHaveValue(/Build Hopp/);
     expect(await signOutFromWebsite("alice")).toMatchObject({ ok: true });
     await expect(page.getByRole("button", { name: "Sign in / sign up" })).toBeVisible();
-    await expect(page.getByLabel("Conversation").locator("option")).toHaveCount(1);
+    await expect(page.getByRole("combobox", { name: "Conversation", exact: true }).locator("option")).toHaveCount(1);
     await expect(page.locator("textarea[readonly]")).toHaveCount(0);
-    await expect(page.locator(".metrics")).toContainText("Saved messages 0");
+    await expect(page.getByText(/^Saved messages/)).toHaveCount(0);
     await seedAccount(worker, "bob");
     await page.reload();
-    await expect(page.locator(".metrics")).toContainText("Saved messages 0");
+    await expect(page.getByText(/^Saved messages/)).toHaveCount(0);
     await expect(page.getByText("Build Hopp", { exact: true })).toHaveCount(0);
     await seedAccount(worker, "alice");
     await page.reload();
-    await page.getByLabel("Conversation").selectOption({ label: "Imported conversation" });
-    await expect(page.locator(".metrics")).toContainText("Saved messages 4");
+    await page.getByRole("combobox", { name: "Conversation", exact: true }).selectOption({ label: "Imported conversation" });
+    await expect(page.getByText("Saved messages (4 of 4 included)")).toBeVisible();
   } finally { await browser.close(); }
 });

@@ -3,7 +3,7 @@
   "private": true,
   "packageManager": "pnpm@10.0.0",
   "scripts": {
-    "dev": "pnpm --filter @contextbridge/extension package:web && pnpm --filter @contextbridge/web dev",
+    "dev": "pnpm --filter @contextbridge/extension package:web:local && pnpm --filter @contextbridge/web dev",
     "dev:extension": "pnpm --filter @contextbridge/extension dev",
     "build": "pnpm --filter @contextbridge/extension package:web && pnpm --filter @contextbridge/web build",
     "typecheck": "pnpm -r --if-present typecheck",

@@ -11,12 +11,6 @@ type PasteJob = { tabId: number; origin: string; prompt: string; expiresAt: numb
 const JOB = "hoppPendingDraft";
 const STATUS = "hoppDraftStatus";
 
-async function recentConversationKey(accountId: string, sourceUrl: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${accountId}\n${sourceUrl}`));
-  const suffix = Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `hoppRecentConversation:${suffix}`;
-}
-
 export default defineBackground(() => {
   chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResponse) => {
     void (async () => {
@@ -80,9 +74,9 @@ export default defineBackground(() => {
         const data = await chrome.storage.session.get(key);
         const config = data[key] as { accountId?: string; url?: string; conversationId?: string } | undefined;
         const account = await currentAccount();
-        if (!config?.url || !_sender.url || new URL(_sender.url).origin !== new URL(config.url).origin || new URL(_sender.url).pathname !== new URL(config.url).pathname) return;
+        if (!config?.url || config.url !== request.url || !_sender.url || new URL(_sender.url).origin !== new URL(config.url).origin || new URL(_sender.url).pathname !== new URL(config.url).pathname) return;
         if (config.accountId !== (account?.accountId ?? "guest")) { await chrome.storage.session.remove(key); await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the active account changed." }); return; }
-        if (config.conversationId) await chrome.storage.session.set({ [`${key}:last`]: { conversationId: config.conversationId, accountId: account?.accountId ?? "guest" } });
+        await chrome.storage.session.set({ [`${key}:last`]: { url: config.url, accountId: account?.accountId ?? "guest" } });
         await chrome.storage.session.remove(key);
         const prefix = request.timedOut ? "Capture timed out; some messages may be missing." : `Captured ${request.count ?? 0} visible messages.`;
         if (!request.count) { await chrome.storage.session.set({ [`${key}:status`]: "No messages found. Open a loaded conversation and try again." }); return; }
@@ -96,7 +90,6 @@ export default defineBackground(() => {
           const merged = await synchronize(convexTransport(account.url, account.token), before, baseline);
           await updateDatabase((current) => { if (JSON.stringify(current) !== JSON.stringify(before)) throw new Error("Saved data changed during sync."); Object.assign(current, merged); }, account.accountId);
           await chrome.storage.local.set({ [baselineId]: JSON.stringify(merged) });
-          await chrome.storage.local.set({ [await recentConversationKey(account.accountId, config.url)]: { accountId: account.accountId, conversationId: config.conversationId, sourceUrl: config.url } });
           await chrome.storage.session.set({ [`${key}:status`]: `${prefix} Saved to your account. Capture completeness is unverified.` });
         } catch {
           await chrome.storage.session.set({ [`${key}:status`]: `${prefix} Saved on this device, but account sync failed. Sign in again or try sync from the website.` });
@@ -106,7 +99,12 @@ export default defineBackground(() => {
     }
     if (request.kind === "hopp-capture-stopped" && _sender.tab?.id) {
       const key = `hoppCapture:${_sender.tab.id}`;
-      void chrome.storage.session.remove(key).then(() => chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the conversation changed." }));
+      void (async () => {
+        const stored = await chrome.storage.session.get(key);
+        if (!request.url || stored[key]?.url !== request.url) return;
+        await chrome.storage.session.remove(key);
+        await chrome.storage.session.set({ [`${key}:status`]: "Capture stopped because the conversation changed." });
+      })();
       return;
     }
     if (request.kind === "hopp-capture-update") {
@@ -129,8 +127,6 @@ export default defineBackground(() => {
           await updateDatabase((state) => {
             changedWithoutMerge = mergeCapturedMessages(state, config.conversationId, config.sessionId, entries, typeof request.title === "string" ? request.title : undefined);
           }, account?.accountId ?? "guest");
-          const scope = account?.accountId ?? "guest";
-          await chrome.storage.local.set({ [await recentConversationKey(scope, config.url)]: { accountId: scope, conversationId: config.conversationId, sourceUrl: config.url } });
           const status = `Found ${entries.length} visible messages. ${changedWithoutMerge ? `${changedWithoutMerge} older or changed message(s) were not merged; review or import manually. ` : ""}Earlier messages may not be loaded; code formatting and attachments may be incomplete.`;
           await chrome.storage.session.set({ [`${configKey}:status`]: status });
           sendResponse({ ok: true, status });

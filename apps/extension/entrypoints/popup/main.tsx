@@ -12,7 +12,7 @@ import {
   GROQ_CONTEXT_SOURCE_TOKEN_ESTIMATE,
 } from "@contextbridge/context-engine";
 import type { ExtractionProvider } from "@contextbridge/context-engine";
-import type { Conversation, LocalDatabase, Provider, ProviderSession, UnifiedMessage } from "@contextbridge/shared-types";
+import type { LocalDatabase, Provider, ProviderSession, UnifiedMessage } from "@contextbridge/shared-types";
 import { Message } from "../../components/Message";
 import { destinationUrls, providerLabels } from "../../providers/destinations";
 import { copyGuestConversations, localRepository, makeId, updateDatabase } from "../../storage/database";
@@ -22,10 +22,13 @@ import { contextService, convexTransport } from "@contextbridge/sync";
 import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccount } from "../../storage/auth";
 import "./style.css";
 
-async function recentConversationKey(accountId: string, sourceUrl: string): Promise<string> {
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${accountId}\n${sourceUrl}`));
-  const suffix = Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-  return `hoppRecentConversation:${suffix}`;
+type CaptureSource = { url: string; accountId: string };
+type ChosenChat = { scope: string; sourceUrl: string | undefined; id: string };
+
+function chatUrl(url?: string): string | undefined {
+  if (!url) return;
+  const parsed = new URL(url);
+  return `${parsed.origin}${parsed.pathname}`;
 }
 
 function App() {
@@ -34,8 +37,8 @@ function App() {
   const [account, setAccount] = useState<HoppAccount | null>(null);
   const [pendingAccount, setPendingAccount] = useState<HoppAccount | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
-  const [conversationId, setConversationId] = useState("");
-  const [selection, setSelection] = useState<{ conversationKey: string; ids: Set<string> } | null>(null);
+  const [chosenChat, setChosenChat] = useState<ChosenChat | null>(null);
+  const [selections, setSelections] = useState<Map<string, Set<string>>>(() => new Map());
   const [transcript, setTranscript] = useState("");
   const [mode, setMode] = useState<"smart" | "hybrid" | "transcript">("hybrid");
   const [destination, setDestination] = useState<Provider>("claude");
@@ -44,13 +47,19 @@ function App() {
   const [notice, setNotice] = useState("Messages stay on this device until you generate context, sync, or transfer them.");
   const [busy, setBusy] = useState(false);
   const [activeTabId, setActiveTabId] = useState<number | undefined>();
-  const [capturing, setCapturing] = useState(false);
+  const [capture, setCapture] = useState<CaptureSource>();
 
   const scope = account?.accountId ?? "guest";
   const state = vault?.scope === scope ? vault.state : null;
+  const sourceUrl = chatUrl(activeUrl);
+  const openChatId = sourceUrl ? state?.sessions.find((session) => session.captureMethod === "live" && session.sourceUrl === sourceUrl)?.conversationId : undefined;
+  const chosenChatId = chosenChat?.scope === scope && chosenChat.sourceUrl === sourceUrl ? chosenChat.id : undefined;
+  const conversation = state?.conversations.find((item) => item.id === (chosenChatId ?? openChatId));
+  const conversationId = conversation?.id ?? "";
+  const capturing = Boolean(capture && capture.accountId === scope && capture.url === sourceUrl);
   const messages = useMemo(() => state?.messages.filter((message) => message.conversationId === conversationId).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
   const conversationKey = JSON.stringify([scope, conversationId]);
-  const selectedIds = selection?.conversationKey === conversationKey ? selection.ids : null;
+  const selectedIds = selections.get(conversationKey) ?? null;
   const sourceMessages = selectedIds ? messages.filter((message) => selectedIds.has(message.id)) : messages;
   const previewKey = JSON.stringify([conversationKey, mode, budget, destination, sourceMessages.map(({ id, contentHash }) => [id, contentHash])]);
   const activePreview = prepared?.key === previewKey ? prepared : null;
@@ -67,62 +76,60 @@ function App() {
       if (!found) {
         const pending = (await chrome.storage.session.get("hoppPendingAccount")).hoppPendingAccount as HoppAccount | undefined;
         if (pending && pending.expiresAt > Date.now()) setPendingAccount(pending);
-        else if ((await chrome.storage.local.get("hoppRememberWebsiteSignIn")).hoppRememberWebsiteSignIn) void openSignIn(true);
+        else if ((await chrome.storage.local.get("hoppRememberWebsiteSignIn")).hoppRememberWebsiteSignIn) {
+          setNotice("Reconnect your Hopp website sign-in to restore conversations saved to your account. Device-only captures remain available here.");
+          void openSignIn(true);
+        }
       }
     });
     void chrome.storage.session.get("hoppDraftStatus").then((result) => { if (typeof result.hoppDraftStatus === "string") setNotice(result.hoppDraftStatus); });
-    void chrome.tabs.query({ active: true, currentWindow: true }).then(async (tabs) => {
+    void chrome.tabs.query({ active: true, currentWindow: true }).then((tabs) => {
       const tab = tabs[0]; setActiveUrl(tab?.url); setActiveTabId(tab?.id);
-      if (tab?.id) {
-        const key = `hoppCapture:${tab.id}`;
-        const stored = await chrome.storage.session.get([key, `${key}:status`, `${key}:last`]);
-        const config = stored[key] as { conversationId?: string; accountId?: string } | undefined;
-        const last = stored[`${key}:last`] as { conversationId?: string; accountId?: string } | undefined;
-        const signedIn = await currentAccount();
-        const scope = signedIn?.accountId ?? "guest";
-        const source = tab.url ? new URL(tab.url) : null;
-        const pointerUrl = source ? `${source.origin}${source.pathname}` : "";
-        const pointerKey = pointerUrl ? await recentConversationKey(scope, pointerUrl) : "";
-        const pointerState = pointerKey ? await chrome.storage.local.get(pointerKey) : {};
-        const pointer = pointerKey ? pointerState[pointerKey] as { accountId?: string; conversationId?: string } | undefined : undefined;
-        setCapturing(Boolean(config && config.accountId === scope));
-        const selected = config?.accountId === scope ? config?.conversationId : last?.accountId === scope ? last?.conversationId : pointer?.accountId === scope ? pointer.conversationId : undefined;
-        if (selected) setConversationId(selected);
-        if (typeof stored[`${key}:status`] === "string") setNotice(stored[`${key}:status`] as string);
-        else if ((await chrome.storage.local.get("hoppRememberWebsiteSignIn")).hoppRememberWebsiteSignIn && !signedIn) setNotice("Reconnect your Hopp website sign-in to restore conversations saved to your account. Device-only captures remain available here.");
-      }
     }).catch(() => undefined);
   }, []);
+  useEffect(() => {
+    if (!activeTabId) return;
+    const key = `hoppCapture:${activeTabId}`;
+    let mounted = true;
+    void chrome.storage.session.get([key, `${key}:status`, `${key}:last`]).then((stored) => {
+      if (!mounted) return;
+      const current = stored[key] as CaptureSource | undefined;
+      const statusSource = current ?? (stored[`${key}:last`] as CaptureSource | undefined);
+      const status = stored[`${key}:status`];
+      setCapture(current);
+      if (statusSource?.url === sourceUrl && statusSource?.accountId === scope && typeof status === "string") setNotice(status);
+    });
+    const updateActiveUrl = (id: number, change: chrome.tabs.TabChangeInfo) => {
+      if (id === activeTabId && change.url) {
+        if (chatUrl(change.url) !== sourceUrl) setNotice("Select a saved chat or start capture on the open chat.");
+        setActiveUrl(change.url);
+      }
+    };
+    chrome.tabs.onUpdated.addListener(updateActiveUrl);
+    return () => { mounted = false; chrome.tabs.onUpdated.removeListener(updateActiveUrl); };
+  }, [activeTabId, scope, sourceUrl]);
   useEffect(() => {
     const listener = (changes: Record<string, chrome.storage.StorageChange>, area: string) => {
       if (area !== "session") return;
       if (changes.hoppAccount) void currentAccount().then(async (found) => {
         const previous = changes.hoppAccount?.oldValue as HoppAccount | undefined;
         if (previous?.accountId !== found?.accountId) {
-          setConversationId(""); setCapturing(false); setPrepared(null);
+          setChosenChat(null); setSelections(new Map()); setPrepared(null);
           if (!found) setNotice("Signed out. Sign in on the Hopp website to see your account conversations.");
         }
         setAccount(found);
         await refresh();
-        if (found && activeUrl) {
-          try {
-            const source = new URL(activeUrl);
-            const key = await recentConversationKey(found.accountId, `${source.origin}${source.pathname}`);
-            const saved = await chrome.storage.local.get(key);
-            const pointer = saved[key] as { accountId?: string; conversationId?: string } | undefined;
-            if (pointer?.accountId === found.accountId && pointer.conversationId) setConversationId(pointer.conversationId);
-          } catch { /* The active tab may not be a web conversation. */ }
-        }
       });
       if (changes.hoppPendingAccount) setPendingAccount((changes.hoppPendingAccount.newValue as HoppAccount | undefined) ?? null);
       if (!activeTabId) return;
-      if (changes[`hoppCapture:${activeTabId}`]) setCapturing(Boolean(changes[`hoppCapture:${activeTabId}`]?.newValue));
+      const config = changes[`hoppCapture:${activeTabId}`];
+      if (config) setCapture(config.newValue as CaptureSource | undefined);
       const status = changes[`hoppCapture:${activeTabId}:status`]?.newValue;
       if (typeof status === "string") { setNotice(status); void refresh(); }
     };
     chrome.storage.onChanged.addListener(listener);
     return () => chrome.storage.onChanged.removeListener(listener);
-  }, [activeTabId, activeUrl]);
+  }, [activeTabId]);
   useEffect(() => { setPrepared(null); }, [previewKey]);
   useEffect(() => {
     if (!account) return;
@@ -130,7 +137,7 @@ function App() {
     const expiry = setTimeout(() => {
       void currentAccount().then(async (found) => {
         if (found) return;
-        setAccount(null); setConversationId(""); setCapturing(false); setPrepared(null);
+        setAccount(null); setChosenChat(null); setSelections(new Map()); setPrepared(null);
         await refresh();
       });
     }, Math.max(0, account.expiresAt - Date.now()));
@@ -138,15 +145,26 @@ function App() {
   }, [account]);
 
   const platform = identifyProvider(activeUrl);
-  const conversation = state?.conversations.find((item) => item.id === conversationId);
-  const snapshot = state?.snapshots.filter((item) => item.conversationId === conversationId).at(-1);
+  const isCapturedChat = state?.sessions.some((item) => item.conversationId === conversationId && item.captureMethod === "live");
+
+  function selectConversation(id: string) {
+    setChosenChat({ scope, sourceUrl, id });
+  }
 
   function toggleMessage(id: string, checked: boolean) {
-    setSelection((previous) => {
-      const ids = new Set(previous?.conversationKey === conversationKey ? previous.ids : []);
+    setSelections((previous) => {
+      const ids = new Set(previous.get(conversationKey));
       if (checked) ids.add(id);
       else ids.delete(id);
-      return { conversationKey, ids };
+      return new Map(previous).set(conversationKey, ids);
+    });
+  }
+
+  function useAllMessages() {
+    setSelections((previous) => {
+      const next = new Map(previous);
+      next.delete(conversationKey);
+      return next;
     });
   }
 
@@ -166,7 +184,7 @@ function App() {
 
   async function signOut() {
     await disconnectWebsiteAccount();
-    setAccount(null); setConversationId(""); setCapturing(false); setPrepared(null); await refresh();
+    setAccount(null); setChosenChat(null); setSelections(new Map()); setPrepared(null); await refresh();
     setNotice("Account disconnected. To end your Clerk session, sign out on the Hopp website.");
   }
 
@@ -192,12 +210,12 @@ function App() {
   }
 
   async function toggleCapture() {
-    if (!activeTabId || !activeUrl) { setNotice("Open a supported conversation and reopen Hopp."); return; }
+    if (!activeTabId || !activeUrl || !sourceUrl) { setNotice("Open a supported conversation and reopen Hopp."); return; }
     const key = `hoppCapture:${activeTabId}`;
     if (capturing) {
       await chrome.storage.session.remove([key, `${key}:status`]);
       await chrome.tabs.sendMessage(activeTabId, { kind: "hopp-stop-capture" }).catch(() => undefined);
-      setCapturing(false); setNotice("Capture stopped for this tab."); return;
+      setCapture(undefined); setNotice("Capture stopped for this tab."); return;
     }
     const source = new URL(activeUrl);
     const supported: Record<string, { provider: Exclude<Provider, "unknown">; path: RegExp }> = {
@@ -210,13 +228,11 @@ function App() {
     };
     const adapter = supported[source.origin];
     if (!adapter || !adapter.path.test(source.pathname)) { setNotice("Open an existing supported conversation before starting capture."); return; }
-    const signedIn = account;
     try {
       const granted = await chrome.permissions.request({ origins: [`${source.origin}/*`] });
       if (!granted) { setNotice("Capture access was not granted."); return; }
       let id = makeId("conv");
       let sessionId = makeId("session");
-      const sourceUrl = `${source.origin}${source.pathname}`;
       await updateDatabase((database) => {
         const now = Date.now();
         let workspace = database.workspaces[0];
@@ -227,10 +243,12 @@ function App() {
         const previous = database.sessions.find((item) => item.conversationId === id && item.provider === adapter.provider && item.sourceUrl === sourceUrl && item.captureMethod === "live");
         if (previous) sessionId = previous.id;
         else database.sessions.push({ id: sessionId, conversationId: id, provider: adapter.provider, sourceUrl, captureMethod: "live" });
-      }, signedIn?.accountId ?? "guest");
-      await chrome.storage.session.set({ [key]: { conversationId: id, sessionId, url: sourceUrl, provider: adapter.provider, accountId: signedIn?.accountId ?? "guest" } });
+      }, scope);
+      const config = { conversationId: id, sessionId, url: sourceUrl, provider: adapter.provider, accountId: scope };
+      await chrome.storage.session.set({ [key]: config });
+      setCapture(config);
       const results = await chrome.scripting.executeScript({ target: { tabId: activeTabId }, func: startProviderCapture, args: [adapter.provider] });
-      setConversationId(id); setCapturing(true); await refresh();
+      selectConversation(id); await refresh();
       setNotice(results[0]?.result ?? "Capture started, but no result was returned. Verify saved messages before generating a handoff.");
     } catch (error) { await chrome.storage.session.remove(key); setNotice(error instanceof Error ? error.message : "Could not start capture."); }
   }
@@ -266,7 +284,7 @@ function App() {
         result = { id: target.id, added: merged.added.length, skipped: merged.skipped.length };
       }, scope);
       if (!result) throw new Error("Import failed.");
-      setConversationId(result.id);
+      selectConversation(result.id);
       await refresh();
       setTranscript("");
       setNotice(`Imported ${result.added} new message${result.added === 1 ? "" : "s"}; skipped ${result.skipped} previously transferred or overlapping item${result.skipped === 1 ? "" : "s"}.`);
@@ -383,12 +401,12 @@ function App() {
   }
 
   async function removeMessage(message: UnifiedMessage) {
-    if (!conversation || !window.confirm(`Remove message #${message.sequence} from this device?`)) return;
+    if (!conversation || message.conversationId !== conversation.id || !window.confirm(`Remove message #${message.sequence} from “${conversation.title}”?`)) return;
     await updateDatabase((database) => {
-      database.messages = database.messages.filter((item) => item.id !== message.id);
+      database.messages = database.messages.filter((item) => item.conversationId !== conversation.id || item.id !== message.id);
       const target = database.conversations.find((item) => item.id === conversation.id);
       if (target) { target.messageCount = database.messages.filter((item) => item.conversationId === target.id).length; target.updatedAt = Date.now(); }
-    });
+    }, scope);
     await refresh();
     setPrepared(null);
     setNotice("Message removed. Active capture may save it again; existing summaries and transfer history may still contain its text.");
@@ -397,9 +415,9 @@ function App() {
   async function removeConversation() {
     if (!state || !conversation || !window.confirm(`Delete “${conversation.title}” and its local history?`)) return;
     const id = conversation.id;
-    if (capturing) await toggleCapture();
-    await updateDatabase((database) => { database.conversations = database.conversations.filter((item) => item.id !== id); database.messages = database.messages.filter((item) => item.conversationId !== id); database.sessions = database.sessions.filter((item) => item.conversationId !== id); database.snapshots = database.snapshots.filter((item) => item.conversationId !== id); database.transfers = database.transfers.filter((item) => item.conversationId !== id); });
-    setConversationId(""); await refresh(); setNotice("Conversation and its local history deleted.");
+    if (capturing && id === openChatId) await toggleCapture();
+    await updateDatabase((database) => { database.conversations = database.conversations.filter((item) => item.id !== id); database.messages = database.messages.filter((item) => item.conversationId !== id); database.sessions = database.sessions.filter((item) => item.conversationId !== id); database.snapshots = database.snapshots.filter((item) => item.conversationId !== id); database.transfers = database.transfers.filter((item) => item.conversationId !== id); }, scope);
+    selectConversation(""); await refresh(); setNotice("Conversation and its local history deleted.");
   }
 
   if (!authLoaded) return <main className="popup"><p>Checking your account…</p></main>;
@@ -409,33 +427,37 @@ function App() {
     <p className="account-hint">{account ? "Signed in · your conversations can sync to the website." : "Your conversations stay on this device. Sign in to save them to the website."}</p>
     {account && <button className="secondary" onClick={() => void (async () => { try { setBusy(true); await syncAccount(account); await refresh(); setNotice("Conversations saved to your account."); } catch { setNotice("Could not save to the website. Your conversations are still on this device."); } finally { setBusy(false); } })()}>Save to website</button>}
     <p className="platform">Current platform: <strong>{providerLabels[platform]}</strong></p>
-    <label>Conversation<select value={conversationId} onChange={(event) => setConversationId(event.target.value)}><option value="">Select a conversation</option>{state.conversations.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
-    <div className="metrics"><span>Saved messages <b>{messages.length}</b></span><span>Context <b>~{snapshot?.estimatedTokens.toLocaleString() ?? 0}</b></span></div>
-    {conversation && state.sessions.some((item) => item.conversationId === conversation.id && item.captureMethod === "live") && <p className="notice">Live capture completeness is unverified. Compare with the source and import missing content before transferring.</p>}
     <section><h2>Capture conversation</h2><p className="hint">Capture starts on the open conversation and stops automatically when it settles. Older unloaded messages or attachments may be missing.</p><button className="primary" onClick={() => void toggleCapture()}>{capturing ? "Cancel capture" : "Start capture"}</button></section>
+    <label>Conversation<select value={conversationId} onChange={(event) => selectConversation(event.target.value)}><option value="">Select a conversation</option>{state.conversations.map((item) => <option key={item.id} value={item.id}>{item.title}</option>)}</select></label>
+    {conversation && (
+      <section className="chat-messages" key={conversationKey} aria-labelledby="chat-title">
+        <h2 id="chat-title">{conversation.title}</h2>
+        {messages.length ? (
+          <details>
+            <summary>{isCapturedChat ? "Captured messages" : "Saved messages"} ({sourceMessages.length} of {messages.length} included)</summary>
+            <p className="hint">{selectedIds ? "The handoff uses the checked messages from this chat." : "The handoff uses every message in this chat. Check a message to start a selection."}</p>
+            {selectedIds && <button type="button" className="secondary" onClick={useAllMessages}>Use all messages</button>}
+            <div className="history">
+              {messages.map((message) => (
+                <div key={message.id}>
+                  <label className="source-option">
+                    <input type="checkbox" checked={selectedIds?.has(message.id) ?? false} onChange={(event) => toggleMessage(message.id, event.target.checked)} />
+                    Include message #{message.sequence}
+                  </label>
+                  <Message message={message} />
+                  <button onClick={() => void removeMessage(message)}>Remove message</button>
+                </div>
+              ))}
+            </div>
+          </details>
+        ) : <p className="hint">No messages saved in this chat yet.</p>}
+        {isCapturedChat && <p className="hint">Older unloaded messages or attachments may be missing.</p>}
+      </section>
+    )}
     <details><summary>Import conversation</summary><p className="hint">Paste a supported JSON export or a transcript with <code>USER:</code> / <code>ASSISTANT:</code> labels.</p><textarea value={transcript} onChange={(event) => setTranscript(event.target.value)} placeholder={'USER: Explain cache invalidation\nASSISTANT: …'} /><button disabled={busy || !transcript.trim()} onClick={() => void importConversation()}>{busy ? "Importing…" : "Import as new conversation"}</button>{conversation && <button className="secondary" disabled={busy || !transcript.trim()} onClick={() => void importConversation(conversation.id)}>Append to {conversation.title}</button>}</details>
     <section><h2>Continue with</h2><div className="providers">{(["chatgpt", "claude", "gemini", "deepseek", "perplexity"] as Provider[]).filter((item) => item !== platform).map((item) => <button key={item} className={destination === item ? "selected" : ""} onClick={() => setDestination(item)}>{providerLabels[item]}</button>)}</div></section>
     <section><h2>Transfer mode</h2><div className="radios">{(["hybrid", "smart", "transcript"] as const).map((item) => <label key={item}><input type="radio" checked={mode === item} onChange={() => setMode(item)} /> {item === "hybrid" ? "Hybrid Context" : item === "smart" ? "Smart Context" : "Full Transcript"}</label>)}</div><label>Estimated token budget<select value={budget} onChange={(event) => setBudget(Number(event.target.value))}>{[4000, 8000, 16000, 32000, 64000].map((value) => <option key={value} value={value}>{value.toLocaleString()}</option>)}</select></label><p className="hint">Smart and Hybrid use an available on-device model, or send conversation text to Hopp's context service and its processing provider when signed in. If processing fails, the preview is labelled as a raw transcript.</p></section>
 
-    {messages.length > 0 && (
-      <details key={conversationKey}>
-        <summary>Choose source messages ({sourceMessages.length} of {messages.length})</summary>
-        <p className="hint">{selectedIds ? "The handoff uses only the checked messages." : "All messages are in scope. Check a message to use only that message, then check any others you want to include."}</p>
-        {selectedIds && <button type="button" className="secondary" onClick={() => setSelection(null)}>Use all messages</button>}
-        <div className="history">
-          {messages.map((message) => (
-            <div key={message.id}>
-              <label className="source-option">
-                <input type="checkbox" checked={selectedIds?.has(message.id) ?? false} onChange={(event) => toggleMessage(message.id, event.target.checked)} />
-                Include message #{message.sequence}
-              </label>
-              <Message message={message} />
-              <button onClick={() => void removeMessage(message)}>Remove message</button>
-            </div>
-          ))}
-        </div>
-      </details>
-    )}
     <p className="hint">Common credential patterns are redacted automatically; review the preview for other sensitive information.</p><div className="actions"><button disabled={!conversation || !sourceMessages.length || busy} onClick={() => void makePreview()}>{busy ? "Preparing…" : "Generate & preview"}</button><button className="primary" disabled={!preview || busy} onClick={() => void openAndFill()}>Open & fill draft</button></div><button style={{ marginTop: 6 }} disabled={!preview} onClick={() => void copyAndOpen()}>Copy & open manually</button>
     {activePreview && conversation && (
       <section className="context-preview">
