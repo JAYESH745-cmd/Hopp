@@ -1,0 +1,21 @@
+{
+  "name": "contextbridge",
+  "private": true,
+  "packageManager": "pnpm@10.0.0",
+  "scripts": {
+    "dev": "pnpm --filter @contextbridge/extension package:web && pnpm --filter @contextbridge/web dev",
+    "dev:extension": "pnpm --filter @contextbridge/extension dev",
+    "build": "pnpm --filter @contextbridge/extension package:web && pnpm --filter @contextbridge/web build",
+    "typecheck": "pnpm -r --if-present typecheck",
+    "test": "pnpm --filter @contextbridge/context-engine --filter @contextbridge/sync test",
+    "test:e2e": "pnpm --filter @contextbridge/extension build && playwright test"
+  },
+  "devDependencies": {
+    "@contextbridge/context-engine": "workspace:*",
+    "@playwright/test": "^1.52.0",
+    "@types/node": "^22.15.0",
+    "convex": "^1.27.0",
+    "convex-test": "^0.0.76",
+    "typescript": "^5.8.3"
+  }
+}

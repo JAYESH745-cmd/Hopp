@@ -1,0 +1,15 @@
+node_modules
+.next
+.wxt
+.output
+.pnpm-store
+*.tsbuildinfo
+apps/web/public/downloads/hopp-chrome.zip
+dist
+coverage
+playwright-report
+test-results
+.env.local
+.convex
+.env.example
+

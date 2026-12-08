@@ -1,0 +1,23 @@
+{
+  "name": "@contextbridge/extension",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "wxt",
+    "build": "wxt build",
+    "package:web": "wxt zip && node ./scripts/copy-download.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@contextbridge/context-engine": "workspace:*",
+    "@contextbridge/shared-types": "workspace:*",
+    "@contextbridge/sync": "workspace:*",
+    "@contextbridge/validation": "workspace:*",
+    "@vitejs/plugin-react": "^4.4.1",
+    "@wxt-dev/module-react": "^1.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "wxt": "^0.20.6"
+  },
+  "devDependencies": { "@types/chrome": "^0.0.318", "@types/react": "^19.1.2", "@types/react-dom": "^19.1.2" }
+}

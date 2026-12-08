@@ -1,0 +1,11 @@
+{
+  "name": "@contextbridge/validation",
+  "version": "0.1.0",
+  "private": true,
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit" },
+  "dependencies": {
+    "@contextbridge/shared-types": "workspace:*",
+    "zod": "^3.24.3"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "name": "@contextbridge/sync",
+  "version": "0.1.0",
+  "private": true,
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit", "test": "vitest run" },
+  "dependencies": { "@contextbridge/shared-types": "workspace:*", "convex": "^1.27.0", "zod": "^3.24.3" },
+  "devDependencies": { "vitest": "^3.1.2" }
+}

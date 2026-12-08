@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "jsx": "react-jsx", "types": ["chrome"] },
+  "include": ["entrypoints/**/*.ts", "entrypoints/**/*.tsx", "components/**/*.tsx", "providers/**/*.ts", "storage/**/*.ts", "types/**/*.d.ts", "wxt.config.ts"]
+}

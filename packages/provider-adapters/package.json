@@ -1,0 +1,8 @@
+{
+  "name": "@contextbridge/provider-adapters",
+  "version": "0.1.0",
+  "private": true,
+  "exports": { ".": "./src/index.ts" },
+  "scripts": { "typecheck": "tsc --noEmit" },
+  "dependencies": { "@contextbridge/context-engine": "workspace:*", "@contextbridge/shared-types": "workspace:*" }
+}

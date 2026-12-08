@@ -1,0 +1,16 @@
+{
+  "name": "@contextbridge/web",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": { "dev": "next dev", "build": "next build", "start": "next start", "typecheck": "tsc --noEmit" },
+  "dependencies": {
+    "@clerk/nextjs": "^6.19.0",
+    "@contextbridge/context-engine": "workspace:*",
+    "@contextbridge/shared-types": "workspace:*",
+    "@contextbridge/sync": "workspace:*",
+    "next": "^15.3.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": { "@types/react": "^19.1.2", "@types/react-dom": "^19.1.2", "@tailwindcss/postcss": "^4.1.5", "tailwindcss": "^4.1.5" }
+}
