@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   createDeterministicSnapshot,
@@ -14,10 +14,10 @@ import {
 import type { ExtractionProvider } from "@contextbridge/context-engine";
 import type { LocalDatabase, Provider, ProviderSession, UnifiedMessage } from "@contextbridge/shared-types";
 import { Message } from "../../components/Message";
+import { attachmentHosts } from "../../providers/attachment-hosts";
 import { destinationUrls, providerLabels } from "../../providers/destinations";
-import { chatGptFileSource } from "../../providers/source-attachments";
+import { conversationSource, type ConversationSource } from "../../providers/conversation-source";
 import { copyGuestConversations, localRepository, makeId, updateDatabase } from "../../storage/database";
-import { openFileReview } from "../../storage/file-handoff";
 import { restoreEmptyAccount, syncAccount } from "../../storage/sync";
 import { startProviderCapture } from "../../providers/capture-chatgpt";
 import { findRepeatedCapture } from "../../providers/merge-capture";
@@ -49,6 +49,7 @@ function App() {
   const [budget, setBudget] = useState(8000);
   const [notice, setNotice] = useState("Messages stay on this device until you generate context, sync, or transfer them.");
   const [busy, setBusy] = useState(false);
+  const openingDraft = useRef(false);
   const [activeTabId, setActiveTabId] = useState<number | undefined>();
   const [capture, setCapture] = useState<CaptureSource>();
 
@@ -59,9 +60,12 @@ function App() {
   const chosenChatId = chosenChat?.scope === scope && chosenChat.sourceUrl === sourceUrl ? chosenChat.id : undefined;
   const conversation = state?.conversations.find((item) => item.id === (chosenChatId ?? openChatId));
   const conversationId = conversation?.id ?? "";
-  const attachmentSources = new Set(state?.sessions.filter((session) => session.conversationId === conversationId && session.captureMethod === "live")
-    .map((session) => chatGptFileSource(session.sourceUrl)).filter((url): url is string => url !== null));
-  const attachmentSource = sourceUrl && attachmentSources.has(sourceUrl) ? sourceUrl : attachmentSources.size === 1 ? [...attachmentSources][0] : undefined;
+  const attachmentSources = new Map<string, ConversationSource>();
+  for (const session of state?.sessions ?? []) {
+    if (session.conversationId !== conversationId || session.captureMethod !== "live") continue;
+    const source = conversationSource(session.sourceUrl);
+    if (source?.provider === session.provider) attachmentSources.set(source.url, source);
+  }
   const capturing = Boolean(capture && capture.accountId === scope && capture.url === sourceUrl);
   const messages = useMemo(() => state?.messages.filter((message) => message.conversationId === conversationId && !message.captureCopyOf).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
   const repeated = useMemo(() => state && conversationId ? findRepeatedCapture(state, conversationId) : undefined, [state, conversationId]);
@@ -275,20 +279,11 @@ function App() {
       else await chrome.tabs.sendMessage(activeTabId, { kind: "hopp-stop-capture" }).catch(() => undefined);
       setCapture(undefined); setNotice("Capture stopped for this tab."); return;
     }
-    const source = new URL(activeUrl);
-    const supported: Record<string, { provider: Exclude<Provider, "unknown">; path: RegExp }> = {
-      "https://chatgpt.com": { provider: "chatgpt", path: /^\/c\/[^/]+/ },
-      "https://claude.ai": { provider: "claude", path: /^\/chat\/[^/]+/ },
-      "https://gemini.google.com": { provider: "gemini", path: /^\/app\/[^/]+/ },
-      "https://chat.deepseek.com": { provider: "deepseek", path: /^\/a\/chat\/s\/[^/]+/ },
-      "https://www.perplexity.ai": { provider: "perplexity", path: /^\/search\/[^/]+/ },
-      "https://perplexity.ai": { provider: "perplexity", path: /^\/search\/[^/]+/ },
-    };
-    const adapter = supported[source.origin];
-    if (!adapter || !adapter.path.test(source.pathname)) { setNotice("Open an existing supported conversation before starting capture."); return; }
+    const adapter = conversationSource(activeUrl);
+    if (!adapter) { setNotice("Open an existing supported conversation before starting capture."); return; }
     let readerTabId: number | undefined;
     try {
-      const granted = await chrome.permissions.request({ origins: [`${source.origin}/*`] });
+      const granted = await chrome.permissions.request({ origins: [`${new URL(activeUrl).origin}/*`] });
       if (!granted) { setNotice("Capture access was not granted."); return; }
       let id = makeId("conv");
       let sessionId = makeId("session");
@@ -453,17 +448,26 @@ function App() {
   }
 
   async function openAndFill() {
-    if (!preview || destination === "unknown") return;
+    if (!preview || destination === "unknown" || openingDraft.current) return;
+    openingDraft.current = true;
+    setBusy(true);
     try {
       const url = destinationUrls[destination];
       const origin = new URL(url).origin;
-      const granted = await chrome.permissions.request({ origins: [`${origin}/*`] });
-      if (!granted) { setNotice("Page access was not granted. Use Copy & open platform instead."); return; }
-      await navigator.clipboard.writeText(preview);
-      const result = await chrome.runtime.sendMessage({ kind: "hopp-open-draft", origin, url, prompt: preview }) as { ok: boolean; error?: string };
+      const sources = [...attachmentSources.values()];
+      const origins = new Set([`${origin}/*`]);
+      for (const source of sources) {
+        origins.add(`${new URL(source.url).origin}/*`);
+        for (const host of attachmentHosts[source.provider]) origins.add(`https://${host}/*`);
+      }
+      const granted = await chrome.permissions.request({ origins: [...origins] });
+      if (!granted) { setNotice("Chrome declined page access. You can still copy the context."); return; }
+      await navigator.clipboard.writeText(preview).catch(() => undefined);
+      const result = await chrome.runtime.sendMessage({ kind: "hopp-open-draft", origin, url, prompt: preview, sources }) as { ok: boolean; error?: string };
       if (!result.ok) throw new Error(result.error ?? "Unable to open destination.");
       setNotice("Opening the destination and attempting to fill its draft. Review and submit it yourself.");
     } catch (error) { setNotice(error instanceof Error ? error.message : "Could not open the destination. Copy the preview manually."); }
+    finally { openingDraft.current = false; setBusy(false); }
   }
 
   function exportConversation(format: "json" | "markdown") {
@@ -537,7 +541,10 @@ function App() {
     <section><h2>Continue with</h2><div className="providers">{(["chatgpt", "claude", "gemini", "deepseek", "perplexity"] as Provider[]).filter((item) => item !== platform).map((item) => <button key={item} className={destination === item ? "selected" : ""} onClick={() => setDestination(item)}>{providerLabels[item]}</button>)}</div></section>
     <section><h2>Transfer mode</h2><div className="radios">{(["hybrid", "smart", "transcript"] as const).map((item) => <label key={item}><input type="radio" checked={mode === item} onChange={() => setMode(item)} /> {item === "hybrid" ? "Hybrid Context" : item === "smart" ? "Smart Context" : "Full Transcript"}</label>)}</div><label>Estimated token budget<select value={budget} onChange={(event) => setBudget(Number(event.target.value))}>{[4000, 8000, 16000, 32000, 64000].map((value) => <option key={value} value={value}>{value.toLocaleString()}</option>)}</select></label><p className="hint">Smart and Hybrid use an available on-device model, or send conversation text to Hopp's context service and its processing provider when signed in. If processing fails, the preview is labelled as a raw transcript.</p></section>
 
-    <p className="hint">Common credential patterns are redacted automatically; review the preview for other sensitive information.</p><div className="actions"><button disabled={!conversation || !sourceMessages.length || busy} onClick={() => void makePreview()}>{busy ? "Preparing…" : "Generate & preview"}</button><button className="primary" disabled={!preview || busy} onClick={() => void openAndFill()}>Open & fill draft</button></div><button style={{ marginTop: 6 }} disabled={!preview} onClick={() => void copyAndOpen()}>Copy & open manually</button>
+    <p className="hint">Common credential patterns are redacted automatically. Review the preview for other sensitive information.</p>
+    {attachmentSources.size > 0 && <p className="hint">Opening the draft also sends all accessible photos and files from this conversation to {providerLabels[destination]}.</p>}
+    <div className="actions"><button disabled={!conversation || !sourceMessages.length || busy} onClick={() => void makePreview()}>{busy ? "Preparing…" : "Generate & preview"}</button><button className="primary" disabled={!preview || busy} onClick={() => void openAndFill()}>{attachmentSources.size ? "Open draft with files" : "Open & fill draft"}</button></div>
+    {!attachmentSources.size && <button style={{ marginTop: 6 }} disabled={!preview} onClick={() => void copyAndOpen()}>Copy & open manually</button>}
     {activePreview && conversation && (
       <section className="context-preview">
         <div className="context-preview-heading">
@@ -546,7 +553,6 @@ function App() {
         </div>
         <p className="hint">{conversation.title} · {activePreview.sourceCount} source {activePreview.sourceCount === 1 ? "message" : "messages"}</p>
         <textarea aria-labelledby="context-preview-title" readOnly value={preview} />
-        {destination !== "unknown" && attachmentSource && <button type="button" className="secondary" disabled={busy} onClick={() => void openFileReview(preview, destination, attachmentSource).catch(() => setNotice("Could not open the file review."))}>Include conversation files</button>}
       </section>
     )}
     <p role="status" className="notice">{notice}</p>

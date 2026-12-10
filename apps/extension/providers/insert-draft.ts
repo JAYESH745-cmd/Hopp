@@ -4,8 +4,10 @@ export type ApprovedDraftUpload = {
 };
 
 /** Runs in the destination tab. Inspects the draft composer only. */
-export async function insertDraft(text: string, upload?: ApprovedDraftUpload): Promise<{ message: string; filesOffered: boolean }> {
-  const message = (value: string, filesOffered = false) => ({ message: value, filesOffered });
+export async function insertDraft(text: string, upload?: ApprovedDraftUpload): Promise<{ message: string; filesOffered: boolean; textInserted: boolean; filesNotOffered: string[] }> {
+  const message = (value: string, filesOffered = false, textInserted = false, filesNotOffered = upload?.files.map((file) => file.name) ?? []) => ({
+    message: value, filesOffered, textInserted, filesNotOffered,
+  });
   const expected = upload ? new URL(upload.destination) : null;
   const atDestination = () => !expected || (location.origin === expected.origin &&
     location.pathname.replace(/\/$/, "") === expected.pathname.replace(/\/$/, ""));
@@ -29,32 +31,47 @@ export async function insertDraft(text: string, upload?: ApprovedDraftUpload): P
       } else {
         if (!document.execCommand("insertText", false, text)) return message("Could not insert the draft. Paste the copied context manually.");
       }
-      if (!upload?.files.length) return message("Hopp inserted the context into the destination draft. Review it and submit it yourself.");
+      if (!upload?.files.length) return message("Hopp inserted the context into the destination draft. Review it and submit it yourself.", false, true);
 
-      const composer = editor.closest("form, chat-input, [data-testid='composer'], [data-testid='composer-container'], [data-testid='chat-input'], [data-type='unified-composer']");
-      const inputs = [...(composer?.querySelectorAll<HTMLInputElement>("input[type='file']") ?? [])]
+      const composerSelector = "form, chat-input, rich-textarea, [data-testid='composer'], [data-testid='composer-container'], [data-testid='chat-input'], [data-type='unified-composer']";
+      const firstComposer = editor.closest(composerSelector);
+      let composer = firstComposer;
+      while (composer && !composer.querySelector("input[type='file']")) {
+        composer = composer.parentElement?.closest(composerSelector) ?? null;
+      }
+      const allInputs = [...(composer?.querySelectorAll<HTMLInputElement>("input[type='file']") ?? [])];
+      const inputs = allInputs
         .filter((input) => !input.matches(":disabled") && !input.closest("[inert]") && !input.files?.length);
-      const compatible = inputs.filter((input) => {
-        if (upload.files.length > 1 && !input.multiple) return false;
+      const compatible = inputs.map((input) => {
         const accept = input.accept.toLowerCase().split(",").map((value) => value.trim()).filter(Boolean);
-        return !accept.length || upload.files.every((file) => accept.some((value) => {
+        const files = upload.files.filter((file) => !accept.length || accept.some((value) => {
           if (value.startsWith(".")) return file.name.toLowerCase().endsWith(value);
           if (value.endsWith("/*")) return file.type.toLowerCase().startsWith(value.slice(0, -1));
           return file.type.toLowerCase() === value;
         }));
-      });
-      const input = compatible[0];
-      if (compatible.length !== 1 || !input || !input.isConnected || !atDestination()) {
-        return message("The context is in the draft. Use the destination’s attachment picker to add your files manually.");
-      }
+        return { input, files: input.multiple ? files : files.slice(0, 1) };
+      }).filter(({ files }) => files.length > 0).sort((a, b) => b.files.length - a.files.length);
+      const best = compatible[0];
+      const canUsePicker = best?.input.isConnected && best.files.length !== compatible[1]?.files.length;
+      // Some composers accept pasted images but create their file picker only when clicked.
+      const canPasteImages = !!firstComposer && !allInputs.length && editor.isConnected && upload.files.every((file) => file.type.startsWith("image/"));
+      const manual = "The context is in the draft. Use the destination’s attachment picker to add your files manually.";
+      if ((!canUsePicker && !canPasteImages) || !atDestination()) return message(manual, false, true);
+      const files = canUsePicker ? best.files : upload.files;
       const transfer = new DataTransfer();
-      for (const file of upload.files) {
+      for (const file of files) {
         const bytes = Uint8Array.from(atob(file.base64), (character) => character.charCodeAt(0));
         transfer.items.add(new File([bytes], file.name, { type: file.type }));
       }
-      input.files = transfer.files;
-      input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
-      return message("Context and files were handed to the destination composer. Check that the files finish uploading before sending the draft.", true);
+      if (canUsePicker) {
+        best.input.files = transfer.files;
+        best.input.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+      } else {
+        const unhandled = editor.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true, composed: true }));
+        if (unhandled) return message(manual, false, true);
+      }
+      const missed = upload.files.filter((file) => !files.includes(file)).map((file) => file.name);
+      return message("Context and files were handed to the destination composer. Check that the files finish uploading before sending the draft.", true, true, missed);
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }

@@ -1,5 +1,8 @@
 import { defineBackground } from "wxt/utils/define-background";
 import { insertDraft } from "../providers/insert-draft";
+import { conversationSource, type ConversationSource } from "../providers/conversation-source";
+import { destinationUrls } from "../providers/destinations";
+import { collectDraftAttachments } from "../providers/draft-attachments";
 import { copyGuestConversations, readDatabase, updateDatabase } from "../storage/database";
 import { mergeCapturedMessages } from "../providers/merge-capture";
 import type { CapturedMessage } from "../providers/merge-capture";
@@ -8,7 +11,7 @@ import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccoun
 import { baselineKey, convexTransport, emptyVault, parseVault, synchronize } from "@contextbridge/sync";
 import { syncAccount } from "../storage/sync";
 
-type PasteJob = { tabId: number; origin: string; prompt: string; expiresAt: number };
+type PasteJob = { tabId: number; origin: string; url: string; prompt: string; sources: ConversationSource[]; expiresAt: number };
 type CaptureJob = { accountId: string; url: string; provider: string; conversationId: string; sessionId: string; ownerTabId?: number; readerTabId?: number };
 const JOB = "hoppPendingDraft";
 const STATUS = "hoppDraftStatus";
@@ -34,6 +37,8 @@ function sameChat(url: string | undefined, expected: string): boolean {
 }
 
 export default defineBackground(() => {
+  let openingDraft = false;
+  const fillingDrafts = new Set<number>();
   chrome.runtime.onMessageExternal.addListener((message: unknown, sender, sendResponse) => {
     void (async () => {
       try {
@@ -88,7 +93,7 @@ export default defineBackground(() => {
     return true;
   });
   chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
-    const request = message as { kind?: string; origin?: string; url?: string; prompt?: string; provider?: string; title?: unknown; messages?: CapturedMessage[]; count?: number; timedOut?: boolean };
+    const request = message as { kind?: string; origin?: string; url?: string; prompt?: string; sources?: ConversationSource[]; provider?: string; title?: unknown; messages?: CapturedMessage[]; count?: number; timedOut?: boolean };
     if (request.kind === "hopp-capture-complete" && _sender.tab?.id) {
       const tabId = _sender.tab.id;
       void (async () => {
@@ -157,21 +162,38 @@ export default defineBackground(() => {
       return true;
     }
     if (request.kind !== "hopp-open-draft") return;
+    if (_sender.url !== chrome.runtime.getURL("/popup.html")) {
+      sendResponse({ ok: false, error: "Open Hopp to start a handoff." });
+      return;
+    }
+    if (openingDraft) {
+      sendResponse({ ok: false, error: "Another handoff is still opening." });
+      return;
+    }
+    openingDraft = true;
     void (async () => {
+      let tabId: number | undefined;
       try {
-        const allowed = ["https://chatgpt.com", "https://claude.ai", "https://gemini.google.com", "https://chat.deepseek.com", "https://www.perplexity.ai"];
-        if (!request.url || !request.origin || !allowed.includes(request.origin) || new URL(request.url).origin !== request.origin || !request.prompt) throw new Error("Invalid destination.");
+        if (!request.url || !request.origin || !Object.values(destinationUrls).includes(request.url) || new URL(request.url).origin !== request.origin || !request.prompt) throw new Error("Invalid destination.");
+        const sources = (Array.isArray(request.sources) ? request.sources : []).flatMap((item) => {
+          const source = conversationSource(item?.url);
+          return source ? [source] : [];
+        });
         const old = await chrome.storage.session.get(JOB);
         const previous = old[JOB] as PasteJob | undefined;
         if (previous && previous.expiresAt > Date.now()) throw new Error("Another handoff is still opening. Try again in a moment.");
         const tab = await chrome.tabs.create({ url: "about:blank", active: false });
         if (!tab.id) throw new Error("Could not create destination tab.");
-        const job: PasteJob = { tabId: tab.id, origin: request.origin, prompt: request.prompt, expiresAt: Date.now() + 60000 };
+        tabId = tab.id;
+        const job: PasteJob = { tabId, origin: request.origin, url: request.url, prompt: request.prompt, sources, expiresAt: Date.now() + 60_000 };
         await chrome.storage.session.set({ [JOB]: job, [STATUS]: "Opening destination…" });
         await chrome.alarms.create("hoppDraftExpiry", { when: job.expiresAt });
         await chrome.tabs.update(tab.id, { url: request.url, active: true });
         sendResponse({ ok: true });
-      } catch (error) { sendResponse({ ok: false, error: error instanceof Error ? error.message : "Could not open destination." }); }
+      } catch (error) {
+        if (tabId !== undefined) await chrome.tabs.remove(tabId).catch(() => undefined);
+        sendResponse({ ok: false, error: error instanceof Error ? error.message : "Could not open destination." });
+      } finally { openingDraft = false; }
     })();
     return true;
   });
@@ -197,15 +219,30 @@ export default defineBackground(() => {
       }
       const stored = await chrome.storage.session.get(JOB);
       const job = stored[JOB] as PasteJob | undefined;
-      if (!job || job.tabId !== tabId) return;
+      if (!job || job.tabId !== tabId || fillingDrafts.has(tabId)) return;
       if (Date.now() > job.expiresAt) { await chrome.storage.session.remove(JOB); await chrome.storage.session.set({ [STATUS]: "Handoff expired. Open Hopp and try again." }); return; }
       if (new URL(tab.url!).origin !== job.origin) return;
-      await chrome.storage.session.remove(JOB);
-      await chrome.alarms.clear("hoppDraftExpiry");
+      fillingDrafts.add(tabId);
       try {
-        const results = await chrome.scripting.executeScript({ target: { tabId }, func: insertDraft, args: [job.prompt] });
-        await chrome.storage.session.set({ [STATUS]: results[0]?.result?.message ?? "Paste the copied context manually." });
-      } catch { await chrome.storage.session.set({ [STATUS]: "Could not access the destination. Paste the copied context manually." }); }
+        const { files, missed } = await collectDraftAttachments(job.sources ?? [], Math.min(Date.now() + 22_000, job.expiresAt - 13_000));
+        const pending = (await chrome.storage.session.get(JOB))[JOB] as PasteJob | undefined;
+        if (pending?.tabId !== tabId || pending.expiresAt <= Date.now()) return;
+        const [injection] = await chrome.scripting.executeScript({
+          target: { tabId }, func: insertDraft, args: [job.prompt, job.url ? { destination: job.url, files } : undefined],
+        });
+        const result = injection?.result;
+        const extra = result?.textInserted && missed ? " Some source attachments were unavailable." : "";
+        await chrome.storage.session.set({ [STATUS]: (result?.message ?? "Paste the copied context manually.") + extra });
+      } catch {
+        await chrome.storage.session.set({ [STATUS]: "Could not fill the destination draft. Paste the copied context there." });
+      } finally {
+        const pending = (await chrome.storage.session.get(JOB))[JOB] as PasteJob | undefined;
+        if (pending?.tabId === tabId) {
+          await chrome.alarms.clear("hoppDraftExpiry");
+          await chrome.storage.session.remove(JOB);
+        }
+        fillingDrafts.delete(tabId);
+      }
     })();
   });
   chrome.alarms.onAlarm.addListener((alarm) => { if (alarm.name === "hoppDraftExpiry") void chrome.storage.session.get(JOB).then(async (stored) => { const job = stored[JOB] as PasteJob | undefined; if (job && job.expiresAt <= Date.now()) { await chrome.storage.session.remove(JOB); await chrome.storage.session.set({ [STATUS]: "Handoff expired. Open Hopp and try again." }); } }); });

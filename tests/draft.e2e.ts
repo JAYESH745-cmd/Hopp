@@ -25,8 +25,8 @@ test("gives files only to the approved new chat and leaves incompatible pickers 
     </form><input type="file" multiple accept=".pdf" hidden>` }));
   const upload: ApprovedDraftUpload = { destination, files: [{ name: "notes.pdf", type: "application/pdf", base64: "UERG" }] };
   // Serialize the injected function as Chrome does so the browser cannot see test scope.
-  async function tryUpload() {
-    return await page.evaluate(`(${insertDraft.toString()})(${JSON.stringify("Context")}, ${JSON.stringify(upload)})`) as Awaited<ReturnType<typeof insertDraft>>;
+  async function tryUpload(files = upload.files) {
+    return await page.evaluate(`(${insertDraft.toString()})(${JSON.stringify("Context")}, ${JSON.stringify({ ...upload, files })})`) as Awaited<ReturnType<typeof insertDraft>>;
   }
   await page.goto("https://claude.ai/chat/existing");
   expect(await tryUpload()).toMatchObject({ filesOffered: false });
@@ -35,4 +35,23 @@ test("gives files only to the approved new chat and leaves incompatible pickers 
   expect(await tryUpload()).toMatchObject({ message: expect.stringContaining("manually"), filesOffered: false });
   await expect(page.locator("textarea")).toHaveValue("Context");
   expect(await page.locator('input[type="file"]').evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).files?.length))).toEqual([0, 0]);
+  await page.reload();
+  const photo = { name: "photo.png", type: "image/png", base64: "iVBORw0=" };
+  expect(await tryUpload([...upload.files, photo])).toMatchObject({ filesOffered: true, filesNotOffered: ["notes.pdf"] });
+  expect(await page.locator('form input[type="file"]').evaluate((node: HTMLInputElement) => node.files?.[0]?.name)).toBe("photo.png");
+});
+
+test("offers approved photos through the composer’s paste handler when no picker is present", async ({ page }) => {
+  const destination = "https://gemini.google.com/app";
+  await page.route(destination, (route) => route.fulfill({ contentType: "text/html", body: `<form><textarea></textarea></form><script>
+    document.querySelector('textarea').addEventListener('paste', event => {
+      event.preventDefault();
+      document.body.dataset.photos = Array.from(event.clipboardData.files).map(file => file.name + ':' + file.type).join(',');
+    });
+  </script>` }));
+  await page.goto(destination);
+  const upload: ApprovedDraftUpload = { destination, files: [{ name: "attachment.png", type: "image/png", base64: "iVBORw0=" }] };
+  expect(await page.evaluate(`(${insertDraft.toString()})(${JSON.stringify("Context")}, ${JSON.stringify(upload)})`)).toMatchObject({ filesOffered: true });
+  await expect(page.locator("textarea")).toHaveValue("Context");
+  await expect(page.locator("body")).toHaveAttribute("data-photos", "attachment.png:image/png");
 });

@@ -2,6 +2,7 @@ import { defineConfig } from "wxt";
 import react from "@vitejs/plugin-react";
 import { resolve } from "node:path";
 import { readFileSync } from "node:fs";
+import { attachmentHosts } from "./providers/attachment-hosts";
 
 let localEnv = "";
 try { localEnv = readFileSync(resolve(process.cwd(), "../../.env.local"), "utf8"); } catch { /* Optional local development configuration. */ }
@@ -20,6 +21,7 @@ export default defineConfig({
     description: "Local-first conversation handoffs between AI platforms.",
     permissions: ["activeTab", "storage", "scripting", "alarms"],
     externally_connectable: { matches: [`${website.protocol}//${website.hostname}/*`] },
-    optional_host_permissions: ["https://*.convex.cloud/*", "https://chatgpt.com/*", "https://claude.ai/*", "https://gemini.google.com/*", "https://chat.deepseek.com/*", "https://www.perplexity.ai/*", "https://perplexity.ai/*"],
+    optional_host_permissions: ["https://*.convex.cloud/*", "https://chatgpt.com/*", "https://claude.ai/*", "https://gemini.google.com/*", "https://chat.deepseek.com/*", "https://www.perplexity.ai/*", "https://perplexity.ai/*",
+      ...Object.values(attachmentHosts).flat().map((host) => `https://${host}/*`)],
   },
 });
