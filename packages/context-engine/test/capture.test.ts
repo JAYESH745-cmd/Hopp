@@ -26,11 +26,12 @@ describe("live capture merging", () => {
     expect(mergeCapturedMessages(state, "c", "s", [msg("old", "older"), msg("new", "newer")])).toBe(1);
     expect(state.messages.map((item) => item.content)).toEqual(["newer"]);
   });
-  it("does not silently duplicate synthetic identities after a page re-render", () => {
+  it("keeps the saved IDs when a re-render gives exact matches new synthetic IDs", () => {
     const state = vault();
     mergeCapturedMessages(state, "c", "s", [{ captureId: "a", role: "user", content: "question" }, { captureId: "b", role: "assistant", content: "answer" }]);
-    expect(mergeCapturedMessages(state, "c", "s", [{ captureId: "new-a", role: "user", content: "question" }, { captureId: "new-b", role: "assistant", content: "answer" }])).toBe(2);
-    expect(state.messages).toHaveLength(2);
+    const storedIds = state.messages.map((item) => item.id);
+    expect(mergeCapturedMessages(state, "c", "s", [{ captureId: "new-a", role: "user", content: "question" }, { captureId: "new-b", role: "assistant", content: "answer" }])).toBe(0);
+    expect(state.messages.map((item) => item.id)).toEqual(storedIds);
     expect(state.messages.every((item) => item.externalMessageId === undefined)).toBe(true);
   });
   it("uses the provider of the associated session", () => {

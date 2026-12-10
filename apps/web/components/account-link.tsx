@@ -47,7 +47,7 @@ function ClerkAccountLink() {
   if (!isLoaded) return <span role="status">Checking account…</span>;
   if (!isSignedIn && pathname === "/extension/connect") return null;
   if (!isSignedIn) return (
-    <SignInButton mode="modal" fallbackRedirectUrl="/dashboard" signUpFallbackRedirectUrl="/dashboard">
+    <SignInButton mode="modal" forceRedirectUrl="/" signUpForceRedirectUrl="/">
       <button type="button" className="button small">Sign in</button>
     </SignInButton>
   );

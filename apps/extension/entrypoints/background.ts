@@ -72,10 +72,9 @@ export default defineBackground(() => {
         } else {
           // The popup requests the site permission and verifies the token itself.
           await assertActiveChallenge();
-          await chrome.storage.session.set({ hoppPendingAccount: account });
+          await chrome.storage.session.set({ hoppPendingAccount: { ...account, openDashboard: !challenge.silent } });
         }
         await chrome.storage.session.remove("hoppLoginChallenge");
-        sendResponse({ ok: true, pending: !hasPermission });
         if (hasPermission && !challenge.silent) {
           const status = await syncAccount(account).then(
             () => "Signed in. Conversations are saved to your account.",
@@ -83,6 +82,7 @@ export default defineBackground(() => {
           );
           if ((await currentAccount())?.accountId === account.accountId) await chrome.storage.session.set({ hoppDraftStatus: status });
         }
+        sendResponse({ ok: true, pending: !hasPermission, openDashboard: hasPermission && !challenge.silent });
       } catch { sendResponse({ ok: false, error: "Unable to connect this sign-in request." }); }
     })();
     return true;
@@ -204,7 +204,7 @@ export default defineBackground(() => {
       await chrome.alarms.clear("hoppDraftExpiry");
       try {
         const results = await chrome.scripting.executeScript({ target: { tabId }, func: insertDraft, args: [job.prompt] });
-        await chrome.storage.session.set({ [STATUS]: results[0]?.result ?? "Paste the copied context manually." });
+        await chrome.storage.session.set({ [STATUS]: results[0]?.result?.message ?? "Paste the copied context manually." });
       } catch { await chrome.storage.session.set({ [STATUS]: "Could not access the destination. Paste the copied context manually." }); }
     })();
   });

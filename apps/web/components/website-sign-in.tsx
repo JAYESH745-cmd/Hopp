@@ -1,7 +1,6 @@
 "use client";
 
 import { SignIn, useAuth } from "@clerk/nextjs";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect } from "react";
 
@@ -10,10 +9,10 @@ export function WebsiteSignIn() {
   const router = useRouter();
 
   useEffect(() => {
-    if (isLoaded && isSignedIn) router.replace("/dashboard");
+    if (isLoaded && isSignedIn) router.replace("/");
   }, [isLoaded, isSignedIn, router]);
 
   if (!isLoaded) return <p role="status">Loading sign-in…</p>;
-  if (isSignedIn) return <p role="status">You’re signed in. <Link href="/dashboard">Open your dashboard</Link>.</p>;
-  return <SignIn path="/sign-in" routing="path" fallbackRedirectUrl="/dashboard" signUpFallbackRedirectUrl="/dashboard" />;
+  if (isSignedIn) return <p role="status">Returning to Hopp…</p>;
+  return <SignIn path="/sign-in" routing="path" forceRedirectUrl="/" signUpForceRedirectUrl="/" />;
 }

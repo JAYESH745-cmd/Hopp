@@ -1,0 +1,6 @@
+.file-review { width: min(100%, 680px); margin: 24px auto; min-height: auto; border: 1px solid #303247; border-radius: 14px; }
+.file-review .actions { margin-top: 8px; }
+.file-review .primary { margin-top: 12px; }
+.file-list { display: grid; gap: 6px; padding: 0; list-style: none; }
+.file-list li { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.file-list button { width: auto; }

@@ -15,12 +15,14 @@ import type { ExtractionProvider } from "@contextbridge/context-engine";
 import type { LocalDatabase, Provider, ProviderSession, UnifiedMessage } from "@contextbridge/shared-types";
 import { Message } from "../../components/Message";
 import { destinationUrls, providerLabels } from "../../providers/destinations";
+import { chatGptFileSource } from "../../providers/source-attachments";
 import { copyGuestConversations, localRepository, makeId, updateDatabase } from "../../storage/database";
+import { openFileReview } from "../../storage/file-handoff";
 import { restoreEmptyAccount, syncAccount } from "../../storage/sync";
 import { startProviderCapture } from "../../providers/capture-chatgpt";
 import { findRepeatedCapture } from "../../providers/merge-capture";
 import { contextService, convexTransport } from "@contextbridge/sync";
-import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccount } from "../../storage/auth";
+import { currentAccount, disconnectWebsiteAccount, parseAccount, type HoppAccount, type PendingHoppAccount } from "../../storage/auth";
 import "./style.css";
 
 type CaptureSource = { url: string; accountId: string; readerTabId?: number };
@@ -36,7 +38,7 @@ function App() {
   const [vault, setVault] = useState<{ scope: string; state: LocalDatabase } | null>(null);
   const [activeUrl, setActiveUrl] = useState<string | undefined>();
   const [account, setAccount] = useState<HoppAccount | null>(null);
-  const [pendingAccount, setPendingAccount] = useState<HoppAccount | null>(null);
+  const [pendingAccount, setPendingAccount] = useState<PendingHoppAccount | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
   const [chosenChat, setChosenChat] = useState<ChosenChat | null>(null);
   const [selections, setSelections] = useState<Map<string, Set<string>>>(() => new Map());
@@ -57,6 +59,9 @@ function App() {
   const chosenChatId = chosenChat?.scope === scope && chosenChat.sourceUrl === sourceUrl ? chosenChat.id : undefined;
   const conversation = state?.conversations.find((item) => item.id === (chosenChatId ?? openChatId));
   const conversationId = conversation?.id ?? "";
+  const attachmentSources = new Set(state?.sessions.filter((session) => session.conversationId === conversationId && session.captureMethod === "live")
+    .map((session) => chatGptFileSource(session.sourceUrl)).filter((url): url is string => url !== null));
+  const attachmentSource = sourceUrl && attachmentSources.has(sourceUrl) ? sourceUrl : attachmentSources.size === 1 ? [...attachmentSources][0] : undefined;
   const capturing = Boolean(capture && capture.accountId === scope && capture.url === sourceUrl);
   const messages = useMemo(() => state?.messages.filter((message) => message.conversationId === conversationId && !message.captureCopyOf).sort((a, b) => a.sequence - b.sequence) ?? [], [state, conversationId]);
   const repeated = useMemo(() => state && conversationId ? findRepeatedCapture(state, conversationId) : undefined, [state, conversationId]);
@@ -77,7 +82,7 @@ function App() {
       setAccount(found); setAuthLoaded(true);
       await refresh();
       if (!found) {
-        const pending = (await chrome.storage.session.get("hoppPendingAccount")).hoppPendingAccount as HoppAccount | undefined;
+        const pending = (await chrome.storage.session.get("hoppPendingAccount")).hoppPendingAccount as PendingHoppAccount | undefined;
         if (pending && pending.expiresAt > Date.now()) setPendingAccount(pending);
         else if ((await chrome.storage.local.get("hoppRememberWebsiteSignIn")).hoppRememberWebsiteSignIn) {
           setNotice("Reconnect your Hopp website sign-in to restore conversations saved to your account. Device-only captures remain available here.");
@@ -123,7 +128,7 @@ function App() {
         setAccount(found);
         await refresh();
       });
-      if (changes.hoppPendingAccount) setPendingAccount((changes.hoppPendingAccount.newValue as HoppAccount | undefined) ?? null);
+      if (changes.hoppPendingAccount) setPendingAccount((changes.hoppPendingAccount.newValue as PendingHoppAccount | undefined) ?? null);
       if (!activeTabId) return;
       const config = changes[`hoppCapture:${activeTabId}`];
       if (config) setCapture(config.newValue as CaptureSource | undefined);
@@ -243,7 +248,7 @@ function App() {
       if (!granted) throw new Error("Account access was not granted.");
       await convexTransport(candidate.url, candidate.token).read();
       await copyGuestConversations(candidate.accountId);
-      const latest = (await chrome.storage.session.get("hoppPendingAccount")).hoppPendingAccount as HoppAccount | undefined;
+      const latest = (await chrome.storage.session.get("hoppPendingAccount")).hoppPendingAccount as PendingHoppAccount | undefined;
       if (latest?.token !== candidate.token) throw new Error("The pending sign-in changed.");
       await chrome.storage.session.set({ hoppAccount: candidate, hoppContextService: { url: candidate.url, token: candidate.token } });
       await chrome.storage.session.remove("hoppPendingAccount");
@@ -252,6 +257,11 @@ function App() {
       try { await syncAccount(candidate); setNotice("Signed in. Conversations saved to your account."); }
       catch { setNotice("Signed in, but website sync failed. Your conversations remain on this device; try Save to website."); }
       await refresh();
+      if (latest.openDashboard && (await currentAccount())?.token === candidate.token) {
+        await chrome.tabs.create({ url: new URL("/dashboard", __HOPP_WEB_URL__).href }).catch(() => {
+          setNotice("Account connected. You can open the dashboard from the Hopp website.");
+        });
+      }
     } catch { setNotice("Could not connect your account. Sign in on the website and try again."); }
   }
 
@@ -536,6 +546,7 @@ function App() {
         </div>
         <p className="hint">{conversation.title} · {activePreview.sourceCount} source {activePreview.sourceCount === 1 ? "message" : "messages"}</p>
         <textarea aria-labelledby="context-preview-title" readOnly value={preview} />
+        {destination !== "unknown" && attachmentSource && <button type="button" className="secondary" disabled={busy} onClick={() => void openFileReview(preview, destination, attachmentSource).catch(() => setNotice("Could not open the file review."))}>Include conversation files</button>}
       </section>
     )}
     <p role="status" className="notice">{notice}</p>

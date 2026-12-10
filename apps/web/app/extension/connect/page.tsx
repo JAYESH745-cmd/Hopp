@@ -54,8 +54,12 @@ function Connect() {
         // Verify the token with the configured backend before sending it to Hopp.
         try { await convexTransport(url, token).read(); }
         catch { throw new Error("Signed in, but Hopp could not verify your account with the account service. Please try again later."); }
-        const { pending } = await sendToHopp(extensionId, { kind: "hopp-website-sign-in", nonce, url, token });
+        const { pending, openDashboard } = await sendToHopp(extensionId, { kind: "hopp-website-sign-in", nonce, url, token });
         rememberHoppExtension(extensionId);
+        if (!pending && openDashboard) {
+          window.location.replace("/dashboard");
+          return;
+        }
         setStatus(pending ? "Sign-in succeeded. Return to Hopp and select Connect account to finish." : "Connected. You can close this tab and return to Hopp.");
       } catch (error) { setStatus(error instanceof Error ? error.message : "Could not connect Hopp."); }
     })();

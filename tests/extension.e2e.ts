@@ -76,7 +76,7 @@ test("signed-out users can use Hopp locally and optionally open website sign-in"
   } finally { await browser.close(); }
 });
 
-test("verified website sign-in connects the extension without pasting a token", async () => {
+for (const hasPermission of [true, false]) test(`extension sign-in opens the dashboard ${hasPermission ? "after connecting" : "after granting account access"}`, async () => {
   const env = await readFile(".env.local", "utf8").catch(() => "");
   const configured = process.env.WXT_CONVEX_URL ?? env.match(/^CONVEX_URL=(.+)$/m)?.[1]?.trim().replace(/^["']|["']$/g, "");
   test.skip(!configured, "A public test deployment URL is needed to exercise the website bridge.");
@@ -86,7 +86,7 @@ test("verified website sign-in connects the extension without pasting a token", 
   await cp(path.resolve("apps/extension/.output/chrome-mv3"), extensionPath, { recursive: true });
   const manifestPath = path.join(extensionPath, "manifest.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  manifest.host_permissions = [`${origin}/*`];
+  if (hasPermission) manifest.host_permissions = [`${origin}/*`];
   await writeFile(manifestPath, JSON.stringify(manifest));
   const browser = await chromium.launchPersistentContext(path.join(temp, "profile"), { channel: "chromium", headless: true, args: [`--disable-extensions-except=${extensionPath}`, `--load-extension=${extensionPath}`] });
   try {
@@ -99,12 +99,27 @@ test("verified website sign-in connects the extension without pasting a token", 
     await popup.getByRole("button", { name: "Import as new conversation", exact: true }).click();
     await expect(popup.getByText("Saved messages (2 of 2 included)")).toBeVisible();
     const website = await openWebsiteFixture(browser, popup);
-    const response = await website.evaluate(async ({ extensionId, serviceUrl }) => {
-      const nonce = new URL(location.href).searchParams.get("nonce");
+    const sendSignIn = (nonceOverride?: string) => website.evaluate(async ({ extensionId, serviceUrl, nonceOverride }) => {
+      const nonce = nonceOverride ?? new URL(location.href).searchParams.get("nonce");
       const payload = btoa(JSON.stringify({ iss: "https://issuer.example", sub: "website-user", exp: Math.floor(Date.now() / 1000) + 3600 })).replace(/=/g, "");
-      return await new Promise<{ ok?: boolean; pending?: boolean } | undefined>((resolve) => chrome.runtime.sendMessage(extensionId, { kind: "hopp-website-sign-in", nonce, url: serviceUrl, token: `x.${payload}.x` }, resolve));
-    }, { extensionId: new URL(worker.url()).host, serviceUrl: origin });
-    expect(response).toMatchObject({ ok: true, pending: false });
+      return await new Promise<{ ok?: boolean; pending?: boolean; openDashboard?: boolean } | undefined>((resolve) => chrome.runtime.sendMessage(extensionId, { kind: "hopp-website-sign-in", nonce, url: serviceUrl, token: `x.${payload}.x` }, resolve));
+    }, { extensionId: new URL(worker.url()).host, serviceUrl: origin, nonceOverride });
+    expect(await sendSignIn()).toMatchObject({ ok: true, pending: !hasPermission, openDashboard: hasPermission });
+    if (hasPermission) {
+      const renewalNonce = await worker.evaluate(async () => {
+        const nonce = crypto.randomUUID();
+        await chrome.storage.session.set({ hoppLoginChallenge: { nonce, expiresAt: Date.now() + 90_000, silent: true } });
+        return nonce;
+      });
+      expect(await sendSignIn(renewalNonce)).toMatchObject({ ok: true, pending: false, openDashboard: false });
+    } else {
+      await popup.evaluate(() => {
+        chrome.permissions.request = async () => true;
+        window.fetch = async () => new Response(JSON.stringify({ status: "success", value: { revision: 0, payload: null } }), { status: 200, headers: { "Content-Type": "application/json" } });
+      });
+      await popup.getByRole("button", { name: "Connect account", exact: true }).click();
+      await expect.poll(() => popup.evaluate(() => (window as Window & { hoppTestConnectUrl?: string }).hoppTestConnectUrl)).toBe("http://localhost:3000/dashboard");
+    }
     await expect(popup.getByRole("button", { name: "Disconnect", exact: true })).toBeVisible();
     await expect(popup.getByRole("button", { name: "Start capture", exact: true })).toBeVisible();
     await popup.getByRole("combobox", { name: "Conversation", exact: true }).selectOption({ label: "Imported conversation" });

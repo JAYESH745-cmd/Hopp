@@ -1,4 +1,5 @@
 export type HoppAccount = { url: string; token: string; accountId: string; expiresAt: number };
+export type PendingHoppAccount = HoppAccount & { openDashboard?: boolean };
 
 export function parseAccount(url: string, token: string): HoppAccount {
   const endpoint = new URL(url);

@@ -1,4 +1,4 @@
-type ExtensionReply = { ok?: boolean; pending?: boolean };
+type ExtensionReply = { ok?: boolean; pending?: boolean; openDashboard?: boolean };
 type ExtensionRuntime = {
   sendMessage?: (extensionId: string, message: unknown, callback: (response?: ExtensionReply) => void) => void;
   lastError?: { message?: string };
